@@ -289,11 +289,14 @@ class _SleepReviewState extends State<SleepReview> {
           decoration: InputDecoration(
             labelText: context.strings.sleepNote,
             hintText: context.strings.whatWouldYouLikeToRememberAbout,
-            helperText: kIsWeb
-                ? context.strings.optionalSavedOnThisDevice
-                : context.strings.sleepNoteSyncHint,
-            helperMaxLines: 4,
           ),
+        ),
+        Text(
+          kIsWeb
+              ? context.strings.optionalSavedOnThisDevice
+              : context.strings.sleepNoteSyncHint,
+          style: Theme.of(context).textTheme.bodySmall
+              ?.copyWith(color: context.palette.muted),
         ),
         const SizedBox(height: 16),
         Text(

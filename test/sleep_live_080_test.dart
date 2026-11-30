@@ -1,6 +1,7 @@
 import 'package:five_more/app/alarm_controller.dart';
 import 'package:five_more/app/theme.dart';
 import 'package:five_more/features/sleep/sleep_review.dart';
+import 'package:five_more/l10n/strings.dart';
 import 'package:five_more/models/alarm.dart';
 import 'package:five_more/models/sleep_session.dart';
 import 'package:five_more/services/alarm_storage.dart';
@@ -19,6 +20,59 @@ AlarmEvent end(String id, DateTime at) => AlarmEvent(
 );
 
 void main() {
+  testWidgets(
+    'large-text diary hint has its own full-width line below the counter',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 34);
+      tester.view.padding = tester.view.viewPadding;
+      addTearDown(tester.view.reset);
+      final journal = SleepJournal()..ready = true;
+      addTearDown(journal.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('ru'),
+          theme: fiveMoreTheme(),
+          supportedLocales: AppLocalizations.supportedLocales,
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: const TextScaler.linear(2)),
+            child: child!,
+          ),
+          home: SleepReview(
+            journal: journal,
+            event: end('sample', DateTime(2026, 11, 30, 7)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final input = find.byType(TextField);
+      final list = find.byType(Scrollable).first;
+      await tester.scrollUntilVisible(input, 140, scrollable: list);
+      await tester.enterText(input, 'Запись');
+      final hint = find.text(appStrings.sleepNoteSyncHint);
+      await tester.scrollUntilVisible(hint, 100, scrollable: list);
+      expect(tester.getSize(hint).width, tester.getSize(input).width);
+      expect(
+        tester.getTopLeft(hint).dy,
+        greaterThanOrEqualTo(tester.getBottomLeft(input).dy),
+      );
+      expect(tester.widget<Text>(hint).maxLines, isNull);
+      tester.view.padding = const FakeViewPadding(top: 24);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 230);
+      await tester.pumpAndSettle();
+      final save = find.widgetWithText(FilledButton, appStrings.saveRating);
+      await tester.scrollUntilVisible(save, 100, scrollable: list);
+      await tester.ensureVisible(save);
+      await tester.pumpAndSettle();
+      expect(save.hitTestable(), findsOneWidget);
+      expect(tester.getRect(save).bottom, lessThanOrEqualTo(410));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
   test(
     'sleep interval query keeps setup outside the latest 500 events',
     () async {
