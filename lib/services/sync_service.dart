@@ -91,6 +91,8 @@ class SyncService extends ChangeNotifier {
   String endpoint = defaultEndpoint;
   String? accountId, sessionId, _token, pendingRecoveryKey;
   bool enabled = false,
+      journalEnabled = false,
+      journalSupported = false,
       audioEnabled = false,
       audioAllowed = false,
       busy = false,
@@ -129,6 +131,7 @@ class SyncService extends ChangeNotifier {
       }
       final settings = await LocalDatabase.instance.setting('sync') ?? {};
       enabled = settings['enabled'] == true;
+      journalEnabled = settings['journalEnabled'] == true;
       audioEnabled = settings['audioEnabled'] == true;
       lastSynced = settings['lastSynced'] is int
           ? DateTime.fromMillisecondsSinceEpoch(settings['lastSynced'] as int)
@@ -425,6 +428,7 @@ class SyncService extends ChangeNotifier {
 
   Future<void> refreshAccount() async {
     final value = await _json('GET', '/v1/account');
+    journalSupported = value['journalSupported'] == true;
     audioAllowed = value['audioAllowed'] == true;
     sessions = (value['sessions'] as List)
         .map((e) => Map<String, dynamic>.from(e as Map))
@@ -448,6 +452,8 @@ class SyncService extends ChangeNotifier {
     _cancelRequests();
     enabled = false;
     audioEnabled = false;
+    journalEnabled = false;
+    journalSupported = false;
     if (signedIn) {
       try {
         await _json('DELETE', '/v1/sessions/$sessionId');
@@ -481,10 +487,11 @@ class SyncService extends ChangeNotifier {
     await db.transaction((txn) async {
       await txn.delete(
         'settings',
-        where: 'key IN (?, ?, ?, ?)',
+        where: 'key IN (?, ?, ?, ?, ?)',
         whereArgs: [
           'sync_binding',
           'sync_cursor',
+          'journal_cursor',
           'uploaded_audio',
           'history_summary',
         ],
@@ -522,8 +529,29 @@ class SyncService extends ChangeNotifier {
     if (value) unawaited(sync());
   }
 
+  Future<void> setJournalEnabled(bool value) async {
+    if (value == journalEnabled) return;
+    final previous = journalEnabled;
+    _generation++;
+    _cancelRequests();
+    journalEnabled = value;
+    try {
+      await _saveSettings();
+      if (!value) {
+        conflicts.removeWhere((record) => record['kind'] == 'journal');
+      }
+    } catch (_) {
+      journalEnabled = previous;
+      rethrow;
+    } finally {
+      notifyListeners();
+    }
+    if (value) unawaited(sync());
+  }
+
   Future<void> _saveSettings() => LocalDatabase.instance.setSetting('sync', {
     'enabled': enabled,
+    'journalEnabled': journalEnabled,
     'audioEnabled': audioEnabled,
     'lastSynced': lastSynced?.millisecondsSinceEpoch,
   });
@@ -559,24 +587,31 @@ class SyncService extends ChangeNotifier {
       }
       conflicts = [];
       while (active()) {
-        final pending = await db.pending(audio: audioAllowed && audioEnabled);
+        final pending = await db.pending(
+          audio: audioAllowed && audioEnabled,
+          journal: journalEnabled && journalSupported,
+        );
         if (pending.isEmpty) break;
+        if (!active()) return;
+        final records = <Map<String, Object?>>[];
+        var bytes = 14; // JSON envelope, brackets and separators.
+        for (final row in pending) {
+          final record = {
+            'kind': row['kind'],
+            'id': row['id'],
+            'data': jsonDecode(row['data'] as String),
+            'revision': row['revision'],
+            'deleted': row['deleted'] == 1,
+          };
+          final size = utf8.encode(jsonEncode(record)).length + 1;
+          if (records.isNotEmpty && bytes + size > 512000) break;
+          records.add(record);
+          bytes += size;
+        }
         final result = await _json(
           'POST',
           '/v1/sync',
-          data: {
-            'records': pending
-                .map(
-                  (row) => {
-                    'kind': row['kind'],
-                    'id': row['id'],
-                    'data': jsonDecode(row['data'] as String),
-                    'revision': row['revision'],
-                    'deleted': row['deleted'] == 1,
-                  },
-                )
-                .toList(),
-          },
+          data: {'records': records},
         );
         if (!active()) return;
         if ((result['accepted'] as List).isNotEmpty) invalidateHistoryCache();
@@ -596,16 +631,35 @@ class SyncService extends ChangeNotifier {
           break;
         }
       }
-      var cursor = cursorData['cursor'] as int;
-      while (active()) {
-        final page = await _json('GET', '/v1/changes?cursor=$cursor');
-        if (!active()) return;
-        for (final raw in page['records'] as List) {
-          await db.receive(Map<String, dynamic>.from(raw as Map));
+      Future<void> pullChanges(
+        String cursorKey,
+        int cursor, {
+        bool journal = false,
+      }) async {
+        while (active()) {
+          final page = await _json(
+            'GET',
+            '/v1/changes?cursor=$cursor${journal ? '&journal_only=true' : ''}',
+          );
+          if (!active()) return;
+          for (final raw in page['records'] as List) {
+            if (!active()) return;
+            await db.receive(Map<String, dynamic>.from(raw as Map));
+          }
+          cursor = page['cursor'] as int;
+          await db.setSetting(cursorKey, {'cursor': cursor});
+          if (page['more'] != true) break;
         }
-        cursor = page['cursor'] as int;
-        await db.setSetting('sync_cursor', {'cursor': cursor});
-        if (page['more'] != true) break;
+      }
+
+      await pullChanges('sync_cursor', cursorData['cursor'] as int);
+      if (active() && journalEnabled && journalSupported) {
+        final saved = await db.setting('journal_cursor');
+        await pullChanges(
+          'journal_cursor',
+          saved?['cursor'] as int? ?? 0,
+          journal: true,
+        );
       }
       if (audioAllowed && audioEnabled && active()) {
         final uploaded = await db.setting('uploaded_audio') ?? {};
@@ -631,6 +685,10 @@ class SyncService extends ChangeNotifier {
         }
       }
       if (active() && conflicts.isEmpty) {
+        if (journalEnabled && !journalSupported) {
+          error = appStrings.journalServerUpdate;
+          return;
+        }
         lastSynced = DateTime.now();
         await _saveSettings();
       }

@@ -452,57 +452,96 @@ class _ClockSheetState extends State<_ClockSheet> {
   }
 
   @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-    padding: EdgeInsets.fromLTRB(
-      24,
-      20,
-      24,
-      MediaQuery.viewInsetsOf(context).bottom + 24,
-    ),
-    child: Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(widget.title, style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 16),
-            if (widget.nextAt != null)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                child: Text(
-                  context.strings.ringsIn(
-                    remainingLabel(widget.nextAt!(_time), widget.now()),
-                  ),
-                  key: const ValueKey('time-remaining'),
-                  style: TextStyle(color: context.palette.morning),
+  Widget build(BuildContext context) {
+    final clock = Padding(
+      padding: const EdgeInsets.fromLTRB(24, 20, 24, 8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(widget.title, style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 16),
+          if (widget.nextAt != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              child: Text(
+                context.strings.ringsIn(
+                  remainingLabel(widget.nextAt!(_time), widget.now()),
                 ),
+                key: const ValueKey('time-remaining'),
+                style: TextStyle(color: context.palette.morning),
               ),
-            TimeComposer(
-              time: _time,
-              onValidityChanged: (valid) => setState(() => _valid = valid),
-              onChanged: (value) => setState(() => _time = value),
             ),
-            const SizedBox(height: 24),
-            FilledButton(
-              onPressed: _valid ? () => Navigator.pop(context, _time) : null,
-              child: Text(context.strings.done),
-            ),
-            if (widget.onSettings != null)
-              TextButton.icon(
-                key: const ValueKey('full-alarm-settings'),
-                onPressed: _valid
-                    ? () {
-                        widget.onSettings!(_time);
-                        Navigator.pop(context);
-                      }
-                    : null,
-                icon: const Icon(Icons.tune_rounded),
-                label: Text(context.strings.allAlarmSettings),
+          TimeComposer(
+            time: _time,
+            onValidityChanged: (valid) => setState(() => _valid = valid),
+            onChanged: (value) => setState(() => _time = value),
+          ),
+        ],
+      ),
+    );
+    final actions = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+      child: OverflowBar(
+        alignment: MainAxisAlignment.center,
+        overflowAlignment: OverflowBarAlignment.center,
+        spacing: 8,
+        children: [
+          FilledButton(
+            onPressed: _valid ? () => Navigator.pop(context, _time) : null,
+            child: Text(context.strings.done),
+          ),
+          if (widget.onSettings != null)
+            TextButton.icon(
+              key: const ValueKey('full-alarm-settings'),
+              onPressed: _valid
+                  ? () {
+                      widget.onSettings!(_time);
+                      Navigator.pop(context);
+                    }
+                  : null,
+              icon: const Icon(Icons.tune_rounded),
+              label: Text(
+                context.strings.allAlarmSettings,
+                textAlign: TextAlign.center,
               ),
-          ],
+            ),
+        ],
+      ),
+    );
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        top: false,
+        child: Align(
+          alignment: Alignment.bottomCenter,
+          heightFactor: 1,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 488),
+            child: LayoutBuilder(
+              builder: (context, bounds) {
+                // With a landscape keyboard or very large text, let the whole
+                // sheet scroll if its actions alone would crowd out the inputs.
+                if (bounds.maxHeight <
+                    100 + MediaQuery.textScalerOf(context).scale(96)) {
+                  return SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [clock, actions],
+                    ),
+                  );
+                }
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(child: SingleChildScrollView(child: clock)),
+                    actions,
+                  ],
+                );
+              },
+            ),
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

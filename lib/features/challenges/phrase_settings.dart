@@ -34,10 +34,10 @@ class _PhraseSettingsState extends State<PhraseSettings> {
     });
   }
 
-  Future<void> _update(bool value, Future<void> Function(bool) save) async {
+  Future<void> _update(Future<void> Function() save) async {
     _show(null);
     try {
-      await save(value);
+      await save();
     } catch (_) {
       _show(appStrings.couldntSaveTheSettingTryAgain, failed: true);
     }
@@ -94,29 +94,47 @@ class _PhraseSettingsState extends State<PhraseSettings> {
               _library.english
                   ? context.strings.englishQuoteSource
                   : _library.supportsBanter
-                  ? context.strings.sayingsAndQuotesFromBooksAndFilms
+                  ? context.strings.quoteBatchHint
                   : context.strings.sayingsAndQuotesFromWikiquote,
             ),
             value: enabled,
             onChanged: canChange
-                ? (value) => _update(value, _library.setEnabled)
+                ? (value) => _update(() => _library.setEnabled(value))
                 : null,
           ),
-          if (!_library.english)
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              title: Text(context.strings.streetwiseQuotes),
-              subtitle: Text(
-                _library.supportsBanter
-                    ? context.strings.quotesToDigitalMayContainStrongLanguage
-                    : context.strings.availableInTheMobileApp,
-              ),
-              value:
-                  enabled && _library.supportsBanter && _library.banterEnabled,
-              onChanged: enabled && canChange && _library.supportsBanter
-                  ? (value) => _update(value, _library.setBanterEnabled)
-                  : null,
+          if (_library.supportsBanter && enabled) ...[
+            Text(
+              context.strings.quoteSources,
+              style: Theme.of(context).textTheme.titleSmall,
             ),
+            RadioGroup<QuoteSelection>(
+              groupValue: _library.selection,
+              onChanged: (value) {
+                if (value != null && canChange) {
+                  _update(() => _library.setSelection(value));
+                }
+              },
+              child: Column(
+                children: [
+                  for (final mode in QuoteSelection.values)
+                    RadioListTile<QuoteSelection>(
+                      contentPadding: EdgeInsets.zero,
+                      value: mode,
+                      enabled: canChange,
+                      title: Text(switch (mode) {
+                        QuoteSelection.regular => context.strings.regularQuotes,
+                        QuoteSelection.mixed => context.strings.mixedQuotes,
+                        QuoteSelection.banterOnly => context.strings.banterOnly,
+                      }),
+                    ),
+                ],
+              ),
+            ),
+            Text(
+              context.strings.quotesToDigitalMayContainStrongLanguage,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
           if (enabled) ...[
             const SizedBox(height: 8),
             Text(

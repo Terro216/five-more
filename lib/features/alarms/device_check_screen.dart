@@ -261,7 +261,9 @@ class _DeviceCheckScreenState extends State<DeviceCheckScreen> {
             constraints: const BoxConstraints(maxWidth: 640),
             child: ListView(
               controller: _scroll,
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+              padding:
+                  MediaQuery.paddingOf(context).copyWith(top: 0) +
+                  const EdgeInsets.fromLTRB(20, 12, 20, 32),
               children: [
                 if (displayError != null)
                   Padding(

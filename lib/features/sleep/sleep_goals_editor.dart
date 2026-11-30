@@ -68,7 +68,9 @@ class _SleepGoalsEditorState extends State<SleepGoalsEditor> {
     body: Form(
       key: _form,
       child: ListView(
-        padding: const EdgeInsets.all(20),
+        padding:
+            MediaQuery.paddingOf(context).copyWith(top: 0) +
+            const EdgeInsets.all(20),
         children: [
           Text(context.strings.personalGoalPrivacy),
           SwitchListTile.adaptive(

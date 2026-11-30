@@ -65,6 +65,36 @@ void main() {
   });
 
   test(
+    'older diary details migrate together and wait for diary consent',
+    () async {
+      await LocalDatabase.instance.close();
+      LocalDatabase.instance = LocalDatabase(path: ':memory:');
+      final old = jsonEncode({
+        'comments': {'night': 'Запись до обновления'},
+        'skipped': ['another'],
+        'sleepEstimates': {
+          'night': {'wakeAt': 42, 'source': 'habit'},
+        },
+        'goals': {'durationMinutes': 450},
+      });
+      SharedPreferences.setMockInitialValues({'five_more.sleep.v1': old});
+      final db = LocalDatabase.instance;
+      final details = await db.records('journal');
+      expect(details, hasLength(2));
+      expect(details.first['comment'], 'Запись до обновления');
+      expect(details.first['estimate']['source'], 'habit');
+      expect(details.last['skipped'], true);
+      expect((await db.setting('journal'))!['goals']['durationMinutes'], 450);
+      expect(await db.pending(), isEmpty);
+      expect(await db.pending(journal: true), hasLength(2));
+      expect(
+        (await SharedPreferences.getInstance()).getString('five_more.sleep.v1'),
+        old,
+      );
+    },
+  );
+
+  test(
     'acknowledging an older upload preserves an edit made during upload',
     () async {
       final db = LocalDatabase.instance;

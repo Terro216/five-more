@@ -13,6 +13,8 @@ import 'quote_downloader.dart';
 
 enum PhraseRefreshState { finished, recent, interrupted }
 
+enum QuoteSelection { regular, mixed, banterOnly }
+
 class PhraseRefresh {
   const PhraseRefresh(this.state, {this.added = 0, this.incomplete = const []});
 
@@ -24,6 +26,7 @@ class PhraseRefresh {
 typedef _SourceCache = ({
   List<MirrorTextQuestion> quotes,
   DateTime? refreshAfter,
+  int page,
 });
 
 /// Downloads happen only on demand in settings. Challenges read local text.
@@ -38,7 +41,8 @@ class PhraseLibrary extends ChangeNotifier {
 
   SharedPreferences? _prefs;
   Future<void>? _loading;
-  bool _enabled = false, _banterEnabled = false, _ringing = false;
+  bool _enabled = false, _ringing = false;
+  QuoteSelection _selection = QuoteSelection.regular;
   bool _changingSetting = false;
   int _generation = 0;
   http.Client? _active;
@@ -48,22 +52,28 @@ class PhraseLibrary extends ChangeNotifier {
 
   bool get ready => _prefs != null;
   bool get enabled => _enabled;
-  bool get banterEnabled => _banterEnabled;
+  QuoteSelection get selection => _selection;
+  bool get _onlyBanter =>
+      supportsBanter && selection == QuoteSelection.banterOnly;
   bool get alarmRinging => _ringing;
   bool get refreshing => _active != null;
   bool get changingSetting => _changingSetting;
 
   Iterable<QuoteSource> get _selectedSources => [
-    if (english) QuoteSource.englishWikiquote else QuoteSource.wikiquote,
-    if (!english && !browser) QuoteSource.citaty,
-    if (supportsBanter && _banterEnabled) QuoteSource.banter,
+    if (english)
+      QuoteSource.englishWikiquote
+    else if (!_onlyBanter)
+      QuoteSource.wikiquote,
+    if (!english && !browser && !_onlyBanter) QuoteSource.citaty,
+    if (supportsBanter && selection != QuoteSelection.regular)
+      QuoteSource.banter,
   ];
 
   Iterable<MirrorTextQuestion> get _downloaded sync* {
     for (final source in _selectedSources) {
       yield* _cache[source]?.quotes ?? const [];
     }
-    if (!english) yield* _legacy;
+    if (!english && !_onlyBanter) yield* _legacy;
   }
 
   int get availableCount => _downloaded
@@ -90,12 +100,18 @@ class PhraseLibrary extends ChangeNotifier {
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
     _enabled = prefs.getBool('phrases.enabled') ?? false;
-    _banterEnabled = prefs.getBool('phrases.banter') ?? false;
+    _selection =
+        QuoteSelection.values
+            .where((mode) => mode.name == prefs.getString('phrases.selection'))
+            .firstOrNull ??
+        (prefs.getBool('phrases.banter') == true
+            ? QuoteSelection.mixed
+            : QuoteSelection.regular);
     _legacy = [
       for (final value in prefs.getStringList('phrases.cache') ?? [])
         if (MirrorTextQuestion.clean(value) case final text?)
           MirrorTextQuestion(text),
-    ].take(200).toList();
+    ];
     _seen.addAll(
       (prefs.getStringList('phrases.seen') ?? [])
           .take(500)
@@ -110,9 +126,7 @@ class PhraseLibrary extends ChangeNotifier {
           final stored = raw[source.name];
           if (stored is! Map || stored['quotes'] is! List) continue;
           final quotes = <MirrorTextQuestion>[];
-          for (final entry in (stored['quotes'] as List).whereType<Map>().take(
-            _limit(source),
-          )) {
+          for (final entry in (stored['quotes'] as List).whereType<Map>()) {
             final value = entry['text'];
             final credit = QuoteCredit.fromJson(entry['credit']);
             final text = value is String
@@ -128,6 +142,7 @@ class PhraseLibrary extends ChangeNotifier {
           final until = stored['refreshAfter'];
           _cache[source] = (
             quotes: quotes,
+            page: stored['page'] as int? ?? 0,
             refreshAfter: until is String ? DateTime.tryParse(until) : null,
           );
         }
@@ -139,33 +154,33 @@ class PhraseLibrary extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setEnabled(bool value) =>
-      _setPreference('phrases.enabled', value, (saved) => _enabled = saved);
+  Future<void> setEnabled(bool value) => _setPreference(
+    () => _prefs!.setBool('phrases.enabled', value),
+    () => _enabled = value,
+  );
 
-  Future<void> setBanterEnabled(bool value) async {
+  Future<void> setSelection(QuoteSelection value) async {
     if (!supportsBanter) return;
     await _setPreference(
-      'phrases.banter',
-      value,
-      (saved) => _banterEnabled = saved,
+      () => _prefs!.setString('phrases.selection', value.name),
+      () => _selection = value,
     );
   }
 
   Future<void> _setPreference(
-    String key,
-    bool value,
-    ValueChanged<bool> apply,
+    Future<bool> Function() write,
+    VoidCallback apply,
   ) async {
     await load();
     if (_changingSetting) return;
     _changingSetting = true;
-    if (!value) _cancelRefresh();
+    _cancelRefresh();
     notifyListeners();
     try {
-      if (!await _prefs!.setBool(key, value)) {
+      if (!await write()) {
         throw StateError(appStrings.couldntSaveYourChoice);
       }
-      apply(value);
+      apply();
     } finally {
       _changingSetting = false;
       notifyListeners();
@@ -205,7 +220,10 @@ class PhraseLibrary extends ChangeNotifier {
         allowed: allowed,
       );
       final batches = await Future.wait(
-        sources.map((source) => download.fetch(source, now)),
+        sources.map(
+          (source) =>
+              download.fetch(source, now, page: _cache[source]?.page ?? 0),
+        ),
       );
       if (!allowed()) return interrupted;
       final next = Map<QuoteSource, _SourceCache>.of(_cache);
@@ -224,9 +242,10 @@ class PhraseLibrary extends ChangeNotifier {
         }
         final delay =
             batch.retryAfter ??
-            (batch.incomplete ? Duration.zero : const Duration(hours: 24));
+            (batch.incomplete ? Duration.zero : const Duration(minutes: 1));
         next[source] = (
-          quotes: quotes.values.take(_limit(source)).toList(),
+          quotes: quotes.values.toList(),
+          page: (_cache[source]?.page ?? 0) + (batch.quotes.isEmpty ? 0 : 1),
           refreshAfter: DateTime.now().add(delay),
         );
       }
@@ -238,6 +257,7 @@ class PhraseLibrary extends ChangeNotifier {
           jsonEncode({
             for (final entry in next.entries)
               entry.key.name: {
+                'page': entry.value.page,
                 'refreshAfter': entry.value.refreshAfter?.toIso8601String(),
                 'quotes': [
                   for (final quote in entry.value.quotes)
@@ -268,9 +288,6 @@ class PhraseLibrary extends ChangeNotifier {
     }
   }
 
-  static int _limit(QuoteSource source) =>
-      source == QuoteSource.banter ? 60 : 160;
-
   MirrorTextQuestion next(
     Random random,
     ChallengeDifficulty difficulty, {
@@ -289,12 +306,22 @@ class PhraseLibrary extends ChangeNotifier {
         }
       }
     }
-    final downloadedKeys = pool.keys.toSet();
-    for (var seed = 0; seed < 30; seed++) {
-      final quote = generateMirrorTextQuestion(Random(seed), difficulty);
-      pool.putIfAbsent(MirrorTextQuestion.answerKey(quote.text), () => quote);
-    }
     final excluded = MirrorTextQuestion.answerKey(previous ?? '');
+    final downloadedKeys = pool.keys.toSet();
+    if (enabled && _onlyBanter) {
+      if (pool.isEmpty || (pool.length == 1 && pool.containsKey(excluded))) {
+        // Short local streetwise sayings keep each difficulty playable before
+        // the first download, including when its source has no suitable length.
+        for (final text in _offlineBanter[difficulty.index]) {
+          pool[MirrorTextQuestion.answerKey(text)] = MirrorTextQuestion(text);
+        }
+      }
+    } else {
+      for (var seed = 0; seed < 30; seed++) {
+        final quote = generateMirrorTextQuestion(Random(seed), difficulty);
+        pool.putIfAbsent(MirrorTextQuestion.answerKey(quote.text), () => quote);
+      }
+    }
     var choices = pool.keys
         .where((key) => key != excluded && !_seen.contains(key))
         .toList();
@@ -333,3 +360,22 @@ class PhraseLibrary extends ChangeNotifier {
     }
   }
 }
+
+const _offlineBanter = [
+  ['Волк встал первым', 'Брат, пора вставать', 'Держи слово, брат'],
+  [
+    'Волк будильник на потом не ставит',
+    'Брат за брата, а подъём по расписанию',
+    'Сказал встану — держи слово',
+  ],
+  [
+    'У волка два правила: встать самому и разбудить стаю',
+    'Брат, пока ты споришь с подушкой, чайник уже закипел',
+    'Если дал слово встать пораньше, подушка поймёт',
+  ],
+  [
+    'Волк обещал стае встретить рассвет и теперь тихо ищет второй носок',
+    'Брат, настоящий хозяин своего утра сам решает, кому сегодня ставить чайник',
+    'Слово крепче будильника, особенно когда вся стая уже ждёт тебя у подъезда',
+  ],
+];

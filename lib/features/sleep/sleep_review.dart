@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../../app/alarm_controller.dart';
@@ -167,7 +168,9 @@ class _SleepReviewState extends State<SleepReview> {
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: Text(context.strings.howDidYouSleep)),
     body: ListView(
-      padding: const EdgeInsets.all(24),
+      padding:
+          MediaQuery.paddingOf(context).copyWith(top: 0) +
+          const EdgeInsets.all(24),
       children: [
         Text(
           context.strings.sleepEnding(sleepDateLabel(_wakeAt)),
@@ -286,8 +289,10 @@ class _SleepReviewState extends State<SleepReview> {
           decoration: InputDecoration(
             labelText: context.strings.sleepNote,
             hintText: context.strings.whatWouldYouLikeToRememberAbout,
-            helperText: context.strings.optionalSavedOnThisDevice,
-            helperMaxLines: 2,
+            helperText: kIsWeb
+                ? context.strings.optionalSavedOnThisDevice
+                : context.strings.sleepNoteSyncHint,
+            helperMaxLines: 4,
           ),
         ),
         const SizedBox(height: 16),
@@ -313,21 +318,6 @@ class _SleepReviewState extends State<SleepReview> {
                   }
                   setState(() => _saving = true);
                   try {
-                    await widget.journal.saveEstimate(
-                      _separate
-                          ? _event.occurrenceId
-                          : _session?.id ?? _event.occurrenceId,
-                      {
-                        'bedtimeCandidate':
-                            _session?.bedtimeCandidate?.millisecondsSinceEpoch,
-                        'fallingAsleepMinutes':
-                            widget.journal.fallingAsleepMinutes,
-                        'source': _session?.bedtimeCandidate == null
-                            ? 'habit'
-                            : 'alarm_setup',
-                        'wakeAt': _event.at.millisecondsSinceEpoch,
-                      },
-                    );
                     await widget.journal.saveEntry(
                       SleepEntry(
                         occurrenceId: _separate
@@ -351,6 +341,16 @@ class _SleepReviewState extends State<SleepReview> {
                         wakeQuality: _wake,
                       ),
                       comment: _comment.text,
+                      firstEstimate: {
+                        'bedtimeCandidate':
+                            _session?.bedtimeCandidate?.millisecondsSinceEpoch,
+                        'fallingAsleepMinutes':
+                            widget.journal.fallingAsleepMinutes,
+                        'source': _session?.bedtimeCandidate == null
+                            ? 'habit'
+                            : 'alarm_setup',
+                        'wakeAt': _event.at.millisecondsSinceEpoch,
+                      },
                     );
                     if (context.mounted) Navigator.pop(context);
                   } catch (_) {

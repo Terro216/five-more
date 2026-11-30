@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:five_more/features/challenges/challenge_models.dart';
 import 'package:five_more/features/challenges/challenge_screen.dart';
 import 'package:five_more/app/theme.dart';
+import 'package:five_more/l10n/strings.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,6 +11,149 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'ui_helpers.dart';
 
 void main() {
+  for (final (size, scale, lang, brightness) in [
+    (const Size(320, 640), 2.0, 'ru', Brightness.light),
+    (const Size(390, 844), 1.0, 'ru', Brightness.dark),
+    (const Size(740, 360), 1.5, 'en', Brightness.light),
+    (const Size(768, 1024), 1.3, 'en', Brightness.dark),
+  ]) {
+    testWidgets(
+      'Stroop answers and feedback keep their positions at $size / $scale / $lang',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = size;
+        tester.view.viewPadding = const FakeViewPadding(
+          top: 24,
+          left: 12,
+          right: 8,
+          bottom: 26,
+        );
+        tester.view.padding = tester.view.viewPadding;
+        tester.platformDispatcher.localesTestValue = [Locale(lang)];
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: Locale(lang),
+            supportedLocales: AppLocalizations.supportedLocales,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            theme: fiveMoreTheme(brightness: brightness),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(textScaler: TextScaler.linear(scale)),
+              child: child!,
+            ),
+            home: ChallengeScreen(
+              kind: ChallengeKind.stroop,
+              difficulty: ChallengeDifficulty.extreme,
+              onComplete: () {},
+              onEmergencyExit: () {},
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final card = find.byKey(const ValueKey('stroop-card'));
+        final options = find.byType(FilledButton);
+        final exit = find.text(appStrings.troubleWithTheChallenge);
+        final exitBounds = tester.getRect(exit);
+        expect(exit.hitTestable(), findsOneWidget);
+        expect(exitBounds.bottom, lessThanOrEqualTo(size.height - 26));
+        final scroll = tester
+            .state<ScrollableState>(find.byType(Scrollable).first)
+            .position;
+        List<Rect> positions() => [
+          for (final f in [card, ...List.generate(8, options.at)])
+            tester.getRect(f).shift(Offset(0, scroll.pixels)),
+        ];
+        final layout = positions();
+        for (var round = 0; round < 5; round++) {
+          expect(positions(), layout);
+          final description = tester
+              .widget<Semantics>(
+                find
+                    .descendant(of: card, matching: find.byType(Semantics))
+                    .first,
+              )
+              .properties
+              .label;
+          final (word, ink) = [
+            for (final word in ChallengeInk.values)
+              for (final ink in ChallengeInk.values)
+                if (description ==
+                    appStrings.theWordIsTheInkIsChoose(word.label, ink.label))
+                  (word, ink),
+          ].single;
+          final answer =
+              find.text(appStrings.whatWordIsWritten).evaluate().isNotEmpty
+              ? word
+              : ink;
+
+          final colors = tester
+              .widgetList<FilledButton>(options)
+              .map((button) => button.style!.foregroundColor!.resolve({})!)
+              .toSet();
+          expect(colors.length, 8);
+          final surface = tester.element(card).palette.panel.computeLuminance();
+          for (final color in colors) {
+            final lum = color.computeLuminance();
+            final contrast = lum > surface
+                ? (lum + .05) / (surface + .05)
+                : (surface + .05) / (lum + .05);
+            expect(contrast, greaterThanOrEqualTo(4.5));
+          }
+          final other = answer == word ? ink : word;
+          final target = find.widgetWithText(
+            FilledButton,
+            (round == 2 ? other : answer).label,
+          );
+          await tester.ensureVisible(target);
+          await tester.pumpAndSettle();
+          expect(target.hitTestable(), findsOneWidget);
+          final offsetAtTap = scroll.pixels;
+          await tester.tap(target);
+          await tester.pump();
+          expect(positions(), layout);
+          expect(scroll.pixels, offsetAtTap);
+          expect(tester.getRect(exit), exitBounds);
+          await tester.pump(const Duration(milliseconds: 550));
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+        }
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+  testWidgets('correct-answer feedback keeps the task and exit in place', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 740);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: fiveMoreTheme(),
+        home: ChallengeScreen(
+          kind: ChallengeKind.math,
+          difficulty: ChallengeDifficulty.easy,
+          onComplete: () {},
+          onEmergencyExit: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final expression = find.byWidgetPredicate(
+      (w) => w is Text && RegExp(r'^\d+ [ +−] \d+').hasMatch(w.data ?? ''),
+    );
+    final y = tester.getTopLeft(expression).dy;
+    final answer = evaluateMath(tester.widget<Text>(expression).data!);
+    await tester.tap(find.widgetWithText(FilledButton, '$answer'));
+    await tester.pump();
+    expect(tester.getTopLeft(expression).dy, y);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(tester.getTopLeft(expression).dy, y);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
   test('saved mixed order and exact one-stage penalty survive restoration', () {
     final session = ChallengeSession(
       kind: ChallengeKind.mixed,

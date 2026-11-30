@@ -302,7 +302,9 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 640),
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 6, 20, 24),
+            padding:
+                MediaQuery.paddingOf(context).copyWith(top: 0, bottom: 0) +
+                const EdgeInsets.fromLTRB(20, 6, 20, 24),
             children: [
               if (!widget.controller.device.supported)
                 _Note(

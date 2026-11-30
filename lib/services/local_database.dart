@@ -12,6 +12,8 @@ class LocalDatabase {
   // Only committed history changes invalidate the in-memory archive cache.
   int _historyRevision = 0;
   int get historyRevision => _historyRevision;
+  int _remoteJournalRevision = 0;
+  int get remoteJournalRevision => _remoteJournalRevision;
   Future<Database>? _opening;
   Future<Database> get database => _opening ??= _open();
 
@@ -100,12 +102,112 @@ class LocalDatabase {
         });
         // Keep the old snapshot for rollback; it is no longer the live store.
       }
+      await _migrateJournalDetails(db);
       return db;
     } catch (_) {
       await db.close();
       _opening = null;
       rethrow;
     }
+  }
+
+  static Future<void> _migrateJournalDetails(Database db) =>
+      db.transaction((txn) async {
+        final rows = await txn.query(
+          'settings',
+          where: 'key = ?',
+          whereArgs: ['journal'],
+        );
+        if (rows.isEmpty) return;
+        final settings =
+            jsonDecode(rows.single['value'] as String) as Map<String, dynamic>;
+        const fields = {
+          'comments': 'comment',
+          'sleepEstimates': 'estimate',
+          'sleepTimezones': 'timeZone',
+        };
+        if (!settings.containsKey('skipped') &&
+            !fields.keys.any(settings.containsKey)) {
+          return;
+        }
+        final details = <String, Map<String, dynamic>>{};
+        for (final field in fields.entries) {
+          final values = settings.remove(field.key) as Map? ?? {};
+          for (final entry in values.entries) {
+            (details[entry.key as String] ??= {})[field.value] = entry.value;
+          }
+        }
+        for (final id
+            in (settings.remove('skipped') as List? ?? []).cast<String>()) {
+          (details[id] ??= {})['skipped'] = true;
+        }
+        for (final entry in details.entries) {
+          final data = entry.value;
+          await _writeJournalDetails(
+            txn,
+            entry.key,
+            data,
+            at:
+                data['timeZone']?['wakeAt'] as int? ??
+                data['estimate']?['wakeAt'] as int?,
+          );
+        }
+        await txn.update(
+          'settings',
+          {'value': jsonEncode(settings)},
+          where: 'key = ?',
+          whereArgs: ['journal'],
+        );
+      });
+
+  static Future<void> _writeJournalDetails(
+    DatabaseExecutor txn,
+    String id,
+    Map<String, dynamic> changes, {
+    int? at,
+  }) async {
+    final existing = await txn.query(
+      'records',
+      columns: ['data'],
+      where: "kind = 'journal' AND id = ?",
+      whereArgs: [id],
+    );
+    final data = existing.isEmpty
+        ? <String, dynamic>{'occurrenceId': id, 'at': 0}
+        : jsonDecode(existing.single['data'] as String) as Map<String, dynamic>;
+    if (at != null) data['at'] = at;
+    for (final field in changes.entries) {
+      if (field.key == 'estimate' && data.containsKey('estimate')) continue;
+      if (field.value == null) {
+        data.remove(field.key);
+      } else {
+        data[field.key] = field.value;
+      }
+    }
+    await _put(txn, 'journal', id, data, data['at'] as int);
+  }
+
+  Future<void> saveJournalDetails(
+    Iterable<String> ids,
+    Map<String, dynamic> changes,
+  ) async {
+    await (await database).transaction((txn) async {
+      for (final id in ids) {
+        await _writeJournalDetails(txn, id, changes);
+      }
+    });
+  }
+
+  Future<void> saveSleepReview(
+    Map<String, dynamic> entry,
+    Map<String, dynamic> details,
+  ) async {
+    final id = entry['occurrenceId'] as String, at = entry['wokeAt'] as int;
+    final changed = await (await database).transaction((txn) async {
+      await _writeJournalDetails(txn, id, details, at: at);
+      return _put(txn, 'sleep', id, entry, at);
+    });
+    if (changed) _historyRevision++;
   }
 
   Future<Map<String, dynamic>?> setting(String key) async {
@@ -226,6 +328,35 @@ class LocalDatabase {
         .toList();
   }
 
+  Future<Map<String, dynamic>> sleepReviews() async {
+    final rows = await (await database).query(
+      'records',
+      columns: ['kind', 'data'],
+      where: "kind IN ('sleep','journal') AND deleted = 0",
+      orderBy: 'at DESC, id DESC',
+    );
+    final sleep = <Map<String, dynamic>>[], details = <Map<String, dynamic>>[];
+    for (final row in rows) {
+      (row['kind'] == 'sleep' ? sleep : details).add(
+        jsonDecode(row['data'] as String) as Map<String, dynamic>,
+      );
+    }
+    Map<String, dynamic> values(String key) => {
+      for (final row in details)
+        if (row[key] != null) row['occurrenceId'] as String: row[key],
+    };
+    return {
+      'entries': sleep,
+      'comments': values('comment'),
+      'sleepEstimates': values('estimate'),
+      'sleepTimezones': values('timeZone'),
+      'skipped': [
+        for (final row in details)
+          if (row['skipped'] == true) row['occurrenceId'],
+      ],
+    };
+  }
+
   Future<bool> isDeleted(String kind, String id) async =>
       (await (await database).query(
         'records',
@@ -245,11 +376,11 @@ class LocalDatabase {
 
   Future<List<Map<String, Object?>>> pending({
     bool audio = false,
+    bool journal = false,
   }) async => (await database).query(
     'records',
-    where:
-        'dirty = 1 AND (kind ${audio ? "IN ('event','sleep','note')" : "IN ('event','sleep')"} OR (kind = ? AND deleted = 1 AND revision > 0))',
-    whereArgs: ['note'],
+    where: "dirty = 1 AND (kind IN ('event','sleep') OR (kind = 'journal' AND ?) OR (kind = 'note' AND (? OR (deleted = 1 AND revision > 0))))",
+    whereArgs: [journal ? 1 : 0, audio ? 1 : 0],
     orderBy: 'at,id',
     limit: 100,
   );
@@ -297,6 +428,9 @@ class LocalDatabase {
       }, conflictAlgorithm: ConflictAlgorithm.replace);
       return true;
     });
+    if (changed && (record['kind'] == 'sleep' || record['kind'] == 'journal')) {
+      _remoteJournalRevision++;
+    }
     if (changed &&
         !fromHistory &&
         (record['kind'] == 'event' || record['kind'] == 'sleep')) {

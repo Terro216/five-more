@@ -156,18 +156,20 @@ def valid_record(raw):
     if not isinstance(raw, dict) or set(raw) != {"kind", "id", "data", "revision", "deleted"}:
         fail(422, "invalid_record")
     kind, identifier, data = raw["kind"], raw["id"], raw["data"]
-    if kind not in ("event", "sleep", "note") or not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9:_.-]{1,150}", identifier):
+    if kind not in ("event", "sleep", "note", "journal") or not isinstance(identifier, str) or not re.fullmatch(r"[a-zA-Z0-9:_.-]{1,150}", identifier):
         fail(422, "invalid_record")
-    if not isinstance(data, dict) or len(json.dumps(data)) > 8192 or type(raw["revision"]) is not int or raw["revision"] < 0 or type(raw["deleted"]) is not bool:
+    max_json_size = 131072 if kind == "journal" else 8192
+    if not isinstance(data, dict) or len(json.dumps(data)) > max_json_size or type(raw["revision"]) is not int or raw["revision"] < 0 or type(raw["deleted"]) is not bool:
         fail(422, "invalid_record")
     allowed = {
         "event": {"eventId", "id", "occurrenceId", "type", "at", "snoozesUsed", "snoozedMinutes", "nextAt"},
         "sleep": {"occurrenceId", "wokeAt", "bedAt", "sleepQuality", "wakeQuality", "occurrences", "bedSource", "wakeSource", "separate"},
+        "journal": {"occurrenceId", "at", "comment", "skipped", "estimate", "timeZone"},
         "note": {"file", "at", "seconds"},
     }[kind]
     if set(data) - allowed:
         fail(422, "unexpected_fields")
-    id_field = {"event": "eventId", "sleep": "occurrenceId", "note": "file"}[kind]
+    id_field = {"event": "eventId", "sleep": "occurrenceId", "journal": "occurrenceId", "note": "file"}[kind]
     if data.get(id_field) != identifier:
         fail(422, "invalid_record_id")
     at = data.get("wokeAt" if kind == "sleep" else "at")
@@ -197,6 +199,29 @@ def valid_record(raw):
             fail(422, "invalid_sleep_members")
         if data.get("bedSource", "manual") not in {"manual", "habit", "alarm_setup"} or data.get("wakeSource", "alarm") not in {"manual", "alarm"} or type(data.get("separate", False)) is not bool:
             fail(422, "invalid_sleep_provenance")
+    if kind == "journal":
+        if identifier.startswith("preview:") or not isinstance(data.get("comment", ""), str) or type(data.get("skipped", False)) is not bool:
+            fail(422, "invalid_journal")
+        fields = {
+            "estimate": {"bedtimeCandidate", "fallingAsleepMinutes", "source", "wakeAt"},
+            "timeZone": {"bedAt", "bedtimeAt", "wakeAt", "bedOffsetMinutes", "wakeOffsetMinutes"},
+        }
+        minute_ranges = {"bedOffsetMinutes": (-1440, 1440), "wakeOffsetMinutes": (-1440, 1440),
+                         "fallingAsleepMinutes": (0, 120)}
+        for name, allowed_fields in fields.items():
+            values = data.get(name, {})
+            if not isinstance(values, dict) or set(values) - allowed_fields:
+                fail(422, "invalid_journal_details")
+            for key, value in values.items():
+                if key == "source":
+                    if value not in ("alarm_setup", "habit", "manual"):
+                        fail(422, "invalid_sleep_provenance")
+                    continue
+                if value is None and key in ("bedtimeCandidate", "bedOffsetMinutes", "wakeOffsetMinutes"):
+                    continue
+                low, high = minute_ranges.get(key, (0, 4133980800000))
+                if type(value) is not int or not low <= value <= high:
+                    fail(422, "invalid_journal_details")
     if kind == "note":
         if not re.fullmatch(r"[a-fA-F0-9-]{36}\.m4a", identifier) or type(data.get("seconds")) is not int or not 0 <= data["seconds"] <= 86400:
             fail(422, "invalid_audio")
@@ -366,7 +391,7 @@ def create_app(config: Config | None = None):
         session = store.authenticated(request)
         with store.connect() as db:
             sessions = [dict(r) for r in db.execute("SELECT id,name,created,expires FROM sessions WHERE account = ? AND expires > ? ORDER BY created DESC", (session["account"], int(time.time())))]
-        return {"accountId": session["account"], "audioAllowed": session["account"] == config.audio_account_id, "sessions": sessions}
+        return {"accountId": session["account"], "journalSupported": True, "audioAllowed": session["account"] == config.audio_account_id, "sessions": sessions}
 
     @app.delete("/v1/sessions/{identifier}")
     def revoke(identifier: str, request: Request):
@@ -421,12 +446,13 @@ def create_app(config: Config | None = None):
         return {"accepted": accepted, "conflicts": conflicts}
 
     @app.get("/v1/changes")
-    def changes(request: Request, cursor: int = 0):
+    def changes(request: Request, cursor: int = 0, journal_only: bool = False):
         account = store.authenticated(request)["account"]
         if cursor < 0:
             fail(422, "invalid_cursor")
         with store.connect() as db:
-            rows = db.execute("SELECT * FROM records WHERE account = ? AND seq > ? ORDER BY seq LIMIT 201", (account, cursor)).fetchall()
+            scope = "kind = 'journal'" if journal_only else "kind != 'journal'"
+            rows = db.execute(f"SELECT * FROM records WHERE account = ? AND seq > ? AND {scope} ORDER BY seq LIMIT 201", (account, cursor)).fetchall()
         page = rows[:200]
         return {"records": [store.unpack(r) for r in page], "cursor": page[-1]["seq"] if page else cursor, "more": len(rows) > 200}
 
@@ -437,7 +463,7 @@ def create_app(config: Config | None = None):
             db.execute("BEGIN")
             cursor = db.execute("SELECT COALESCE(MAX(seq),0) FROM records WHERE account = ?", (account,)).fetchone()[0]
             rows = db.execute("SELECT * FROM records WHERE account = ? AND kind = 'event' ORDER BY at DESC,id DESC LIMIT 500", (account,)).fetchall()
-            rows += db.execute("SELECT * FROM records WHERE account = ? AND kind != 'event' ORDER BY at DESC,id DESC", (account,)).fetchall()
+            rows += db.execute("SELECT * FROM records WHERE account = ? AND kind IN ('sleep','note') ORDER BY at DESC,id DESC", (account,)).fetchall()
         return {"records": [store.unpack(r) for r in rows], "cursor": cursor}
 
     @app.get("/v1/history")

@@ -171,7 +171,9 @@ Future<String?> registerQr(BuildContext context) => Navigator.push<String>(
     builder: (context) => Scaffold(
       appBar: AppBar(title: Text(context.strings.registerQrCode)),
       body: Padding(
-        padding: const EdgeInsets.all(24),
+        padding:
+            MediaQuery.paddingOf(context).copyWith(top: 0) +
+            const EdgeInsets.all(24),
         child: QrTask(onMatched: (code) => Navigator.pop(context, code)),
       ),
     ),

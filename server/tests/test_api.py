@@ -264,6 +264,31 @@ class ApiTest(unittest.TestCase):
         self.assertTrue(changes['records'][0]['deleted'])
         self.assertGreater(changes['cursor'], cursor)
 
+    def test_private_diary_round_trip_is_independent_of_ratings_and_old_clients(self):
+        diary = {'kind': 'journal', 'id': 'night', 'revision': 0, 'deleted': False,
+                 'data': {'occurrenceId': 'night', 'at': 1793200000000, 'comment': 'Спал спокойно 🌙',
+                          'estimate': {'source': 'habit', 'fallingAsleepMinutes': 20},
+                          'timeZone': {'wakeAt': 1793200000000, 'wakeOffsetMinutes': 180}}}
+        self.assertTrue(self.client.get('/v1/account', headers=self.headers).json()['journalSupported'])
+        self.assertEqual(self.sync([diary]).json()['accepted'][0]['revision'], 1)
+        self.assertEqual(self.sync([diary]).json()['accepted'][0]['revision'], 1)
+        for path in ('/v1/changes', '/v1/bootstrap'):
+            self.assertEqual(self.client.get(path, headers=self.headers).json()['records'], [])
+        path = '/v1/changes?journal_only=true'
+        page = self.client.get(path, headers=self.headers).json()
+        self.assertEqual(page['records'][0]['data'], diary['data'])
+        other = self.register(Authenticator())
+        self.assertEqual(self.client.get(path, headers={'Authorization': 'Bearer ' + other['token']}).json()['records'], [])
+        del diary['data']['comment']
+        self.assertEqual(self.sync([diary]).json()['conflicts'][0]['revision'], 1)
+        diary['revision'] = 1
+        self.assertEqual(self.sync([diary]).json()['accepted'][0]['revision'], 2)
+        latest = self.client.get(path + '&cursor=' + str(page['cursor']), headers=self.headers).json()
+        self.assertNotIn('comment', latest['records'][0]['data'])
+        for field, value in (('comment', {}), ('skipped', 1), ('estimate', {'audio': 'file'}), ('timeZone', {'wakeOffsetMinutes': 9999})):
+            invalid = dict(diary, data={**diary['data'], field: value})
+            self.assertEqual(self.sync([invalid]).status_code, 422)
+
     def test_unauthorized_requests_and_large_body(self):
         for path in ('/v1/account', '/v1/bootstrap', '/v1/history', '/v1/summary', '/v1/changes'):
             self.assertEqual(self.client.get(path).status_code, 401)

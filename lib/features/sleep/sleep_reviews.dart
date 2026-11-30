@@ -79,7 +79,9 @@ class SleepReviews extends StatelessWidget {
             .where((s) => !s.occurrences.any(journal.reported))
             .toList();
         return ListView(
-          padding: const EdgeInsets.all(24),
+          padding:
+              MediaQuery.paddingOf(context).copyWith(top: 0) +
+              const EdgeInsets.all(24),
           children: [
             Text(context.strings.chooseADateToRateYourSleep),
             if (pending.isNotEmpty)

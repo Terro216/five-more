@@ -189,7 +189,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   void _prepareRound() {
     _roundSerial++;
     _previewTimer?.cancel();
-    _feedback = null;
+    if (!_feedbackCorrect) _feedback = null;
     _transitioning = false;
     _selected.clear();
     _memoryMistake = false;
@@ -374,6 +374,11 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   @override
   Widget build(BuildContext context) {
     final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final success = _feedbackCorrect && _feedback != null;
+    final mistake = !_feedbackCorrect && _feedback != null;
+    final greeting = widget.practice
+        ? context.strings.testAlarmLabel
+        : context.strings.goodMorning;
     final currentNumber = (_session.completedSteps + (_transitioning ? 0 : 1))
         .clamp(1, _session.totalSteps);
     return PopScope(
@@ -395,14 +400,59 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
                         children: [
                           if (!keyboardVisible) ...[
                             if (widget.alarmAction == null)
-                              Icon(Icons.wb_twilight_rounded, color: _accent),
+                              Icon(
+                                success
+                                    ? Icons.check_rounded
+                                    : mistake
+                                    ? Icons.replay_rounded
+                                    : Icons.wb_twilight_rounded,
+                                color: mistake
+                                    ? Theme.of(context).colorScheme.error
+                                    : _accent,
+                              ),
                             const SizedBox(width: 10),
                             Expanded(
-                              child: Text(
-                                widget.practice
-                                    ? context.strings.testAlarmLabel
-                                    : context.strings.goodMorning,
-                                style: TextStyle(color: _muted, fontSize: 15),
+                              child: Semantics(
+                                liveRegion: true,
+                                excludeSemantics: true,
+                                label: _feedback ?? greeting,
+                                child: IndexedStack(
+                                  index: success
+                                      ? 1
+                                      : mistake
+                                      ? (_session.completedSteps == 0 ? 2 : 3)
+                                      : 0,
+                                  alignment: AlignmentDirectional.centerStart,
+                                  children: [
+                                    Text(
+                                      greeting,
+                                      style: TextStyle(
+                                        color: _muted,
+                                        fontSize: 15,
+                                      ),
+                                    ),
+                                    Text(
+                                      context.strings.correctAnswerShort,
+                                      style: TextStyle(
+                                        color: _accent,
+                                        fontSize: 15,
+                                      ),
+                                    ),
+                                    for (final label in [
+                                      context.strings.firstStageShort,
+                                      context.strings.backOneStageShort,
+                                    ])
+                                      Text(
+                                        label,
+                                        style: TextStyle(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .error,
+                                          fontSize: 15,
+                                        ),
+                                      ),
+                                  ],
+                                ),
                               ),
                             ),
                           ] else
@@ -423,22 +473,6 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
                     Padding(
                       padding: const EdgeInsets.all(12),
                       child: Text(_progressError!),
-                    ),
-                  if (_feedback != null)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 8, 24, 12),
-                      child: Semantics(
-                        liveRegion: true,
-                        child: Text(
-                          _feedback!,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: _feedbackCorrect
-                                ? _accent
-                                : Theme.of(context).colorScheme.error,
-                          ),
-                        ),
-                      ),
                     ),
                   Expanded(
                     child: IgnorePointer(
@@ -690,7 +724,14 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       FilledButton(
         key: const ValueKey('typed-challenge-submit'),
         onPressed: _transitioning || _finished ? null : _submitTextAnswer,
-        child: Text(appStrings.checkAnswer),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(
+            _transitioning
+                ? appStrings.correctAnswerShort
+                : appStrings.checkAnswer,
+          ),
+        ),
       ),
       if ((mirrored ? _mirror?.credit : null) case final credit?)
         ExpansionTile(
@@ -947,6 +988,12 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_memoryMistake)
+          Text(
+            appStrings.someSquaresDontMatchCompareYourAnswer,
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
         _instruction(
           _memoryMistake
               ? appStrings.reviewThePattern
@@ -1086,16 +1133,35 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
 
   Widget _buildStroop() {
     final question = _stroop!;
+    final readWord = question.target == StroopTarget.word;
+    final compact = MediaQuery.sizeOf(context).height < 680;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _instruction(
-          appStrings.whatColorIsTheText,
-          appStrings.focusOnTheInkColor,
-        ),
-        const SizedBox(height: 24),
+        if (_hard)
+          IndexedStack(
+            index: readWord ? 1 : 0,
+            alignment: Alignment.center,
+            children: [
+              for (final prompt in [
+                appStrings.whatColorIsTheText,
+                appStrings.whatWordIsWritten,
+              ])
+                _instruction(prompt, appStrings.chooseByButtonLabel),
+            ],
+          )
+        else
+          _instruction(
+            appStrings.whatColorIsTheText,
+            appStrings.focusOnTheInkColor,
+          ),
+        SizedBox(height: compact ? 12 : 24),
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 38),
+          key: const ValueKey('stroop-card'),
+          padding: EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: compact ? 12 : 38,
+          ),
           decoration: BoxDecoration(
             color: _surface,
             borderRadius: BorderRadius.circular(28),
@@ -1106,30 +1172,79 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
               question.ink.label,
             ),
             excludeSemantics: true,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                question.word.label.toUpperCase(),
-                style: TextStyle(
-                  color: _inkColor(question.ink),
-                  fontSize: 38,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1,
+            child: SizedBox(
+              height: MediaQuery.textScalerOf(context).scale(38) * 1.25,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  question.word.label.toUpperCase(),
+                  style: TextStyle(
+                    color: _inkColor(question.ink),
+                    fontSize: 38,
+                    height: 1.25,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1,
+                  ),
                 ),
               ),
             ),
           ),
         ),
-        const SizedBox(height: 20),
-        ...question.choices.map(
-          (choice) => Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: _answerButton(
-              label: choice.label,
-              swatch: _hard ? null : _inkColor(choice),
-              onPressed: () => _answer(question.accepts(choice)),
-            ),
-          ),
+        SizedBox(height: compact ? 12 : 20),
+        LayoutBuilder(
+          builder: (context, bounds) {
+            // Size every round for the longest localized answer, including
+            // colors that did not appear in this draw.
+            final leading = _hard ? 0.0 : 30.0;
+            final painter = TextPainter(
+              textDirection: Directionality.of(context),
+              textScaler: MediaQuery.textScalerOf(context),
+              locale: Localizations.localeOf(context),
+            );
+            var labelWidth = 0.0, labelHeight = 0.0;
+            for (final color in ChallengeInk.values) {
+              painter.text = TextSpan(
+                text: color.label,
+                style: _answerTextStyle,
+              );
+              painter.layout(
+                maxWidth: max(
+                  1.0,
+                  bounds.maxWidth - _answerPadding.horizontal - leading,
+                ),
+              );
+              labelWidth = max(labelWidth, painter.maxIntrinsicWidth);
+              labelHeight = max(labelHeight, painter.height);
+            }
+            painter.dispose();
+            final twoColumns =
+                _hard &&
+                (bounds.maxWidth - 8) / 2 >=
+                    labelWidth.ceil() + _answerPadding.horizontal;
+            final width = twoColumns
+                ? (bounds.maxWidth - 8) / 2
+                : bounds.maxWidth;
+            return Wrap(
+              spacing: 8,
+              runSpacing: 10,
+              children: [
+                for (final choice in question.choices)
+                  SizedBox(
+                    width: width,
+                    height: max(
+                      62.0,
+                      labelHeight.ceilToDouble() + _answerPadding.vertical,
+                    ),
+                    child: _answerButton(
+                      label: choice.name.label,
+                      labelColor: _hard ? _inkColor(choice.ink) : null,
+                      swatch: _hard ? null : _inkColor(choice.ink),
+                      onPressed: () => _answer(question.accepts(choice.name)),
+                    ),
+                  ),
+              ],
+            );
+          },
         ),
       ],
     );
@@ -1233,20 +1348,26 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       Theme.of(context).textTheme.labelLarge!
           .copyWith(fontSize: 19, fontWeight: FontWeight.w600);
 
+  static const _answerPadding = EdgeInsets.symmetric(
+    horizontal: 20,
+    vertical: 16,
+  );
+
   Widget _answerButton({
     required String label,
     required VoidCallback? onPressed,
     Color? swatch,
+    Color? labelColor,
     bool accent = false,
   }) => FilledButton(
     onPressed: onPressed,
     style: FilledButton.styleFrom(
       backgroundColor: accent ? _accent : _surface,
-      foregroundColor: accent ? _background : _text,
+      foregroundColor: labelColor ?? (accent ? _background : _text),
       disabledBackgroundColor: _surface,
       disabledForegroundColor: _muted.withValues(alpha: 0.5),
       minimumSize: const Size(64, 62),
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+      padding: _answerPadding,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       textStyle: _answerTextStyle,
     ),
@@ -1267,16 +1388,27 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     ),
   );
 
-  Color _inkColor(ChallengeInk ink) => switch (ink) {
-    ChallengeInk.red => context.palette.red,
-    ChallengeInk.blue => context.palette.blue,
-    ChallengeInk.yellow => context.palette.morning,
-    ChallengeInk.green => context.palette.green,
-    ChallengeInk.purple =>
-      Theme.of(context).brightness == Brightness.dark
-          ? const Color(0xFFD5ABFF)
-          : const Color(0xFF763A91),
-  };
+  Color _inkColor(ChallengeInk ink) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return switch (ink) {
+      ChallengeInk.red => dark ? const Color(0xFFFF7468) : context.palette.red,
+      ChallengeInk.blue =>
+        dark ? const Color(0xFF7392FF) : const Color(0xFF294CAC),
+      ChallengeInk.yellow =>
+        dark ? const Color(0xFFEEE563) : const Color(0xFF786800),
+      ChallengeInk.green => context.palette.green,
+      ChallengeInk.purple =>
+        dark ? const Color(0xFFD5ABFF) : const Color(0xFF763A91),
+      ChallengeInk.skyBlue =>
+        dark ? const Color(0xFF83D8FF) : const Color(0xFF146F94),
+      ChallengeInk.orange =>
+        dark ? const Color(0xFFFFAA53) : const Color(0xFFA44D00),
+      ChallengeInk.teal =>
+        dark ? const Color(0xFF4CD2B8) : const Color(0xFF00746B),
+      ChallengeInk.pink =>
+        dark ? const Color(0xFFFF9ECD) : const Color(0xFFB53878),
+    };
+  }
 }
 
 class _CaptchaLines extends CustomPainter {

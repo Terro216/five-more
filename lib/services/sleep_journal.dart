@@ -15,8 +15,7 @@ class SleepJournal extends ChangeNotifier {
   SleepGoals goals = const SleepGoals();
   Map<String, dynamic> sleepEstimates = {};
   Map<String, dynamic> comments = {};
-  // Local wall times keep historical regularity stable after travel. These
-  // offsets are not added to the existing statistics-sync contract.
+  // Preserve the wall times recorded on the device where the night was rated.
   Map<String, dynamic> sleepTimezones = {};
   Future<void> setGoals(SleepGoals value) async {
     final previous = goals;
@@ -30,11 +29,20 @@ class SleepJournal extends ChangeNotifier {
   }
 
   Future<void> saveEstimate(String id, Map<String, Object?> value) async {
+    if (!ready) throw StateError(appStrings.sleepDiaryUnavailable);
     // Preserve the first proposal separately from later manual corrections.
     if (sleepEstimates.containsKey(id)) return;
     sleepEstimates[id] = value;
     try {
-      await _persist();
+      if (usesSqlite) {
+        await LocalDatabase.instance.saveJournalDetails(
+          [id],
+          {'estimate': value},
+        );
+        _notify();
+      } else {
+        await _persist();
+      }
     } catch (_) {
       sleepEstimates.remove(id);
       rethrow;
@@ -50,48 +58,44 @@ class SleepJournal extends ChangeNotifier {
   bool ready = false;
   String? error;
   bool _disposed = false;
+  int _remoteRevision = -1;
   void _notify() {
     if (!_disposed) notifyListeners();
   }
 
   Future<void> load() async {
     try {
-      final stored = usesSqlite
-          ? await LocalDatabase.instance.setting('journal')
-          : null;
-      final raw = usesSqlite
-          ? jsonEncode({
-              ...?stored,
-              'entries': await LocalDatabase.instance.records('sleep'),
-              'notes': await LocalDatabase.instance.records('note'),
-            })
-          : (await SharedPreferences.getInstance()).getString(_key);
-      if (raw != null) {
-        final data = jsonDecode(raw) as Map<String, dynamic>;
+      Map<String, dynamic>? data;
+      if (usesSqlite) {
+        final db = LocalDatabase.instance;
+        await _readReviews();
+        data = {
+          ...?await db.setting('journal'),
+          'notes': await db.records('note'),
+        };
+      } else {
+        final raw = (await SharedPreferences.getInstance()).getString(_key);
+        if (raw != null) {
+          data = jsonDecode(raw) as Map<String, dynamic>;
+          _applyReviews(data);
+        }
+      }
+      if (data != null) {
         goals = SleepGoals.fromJson(
           Map<String, dynamic>.from(data['goals'] as Map? ?? {}),
         );
-        comments = Map<String, dynamic>.from(data['comments'] as Map? ?? {});
-        sleepEstimates = Map<String, dynamic>.from(
-          data['sleepEstimates'] as Map? ?? {},
-        );
-        sleepTimezones = Map<String, dynamic>.from(
-          data['sleepTimezones'] as Map? ?? {},
-        );
-        entries = (data['entries'] as List? ?? [])
-            .map(
-              (e) => SleepEntry.fromJson(Map<String, dynamic>.from(e as Map)),
-            )
-            .toList();
         notes = (data['notes'] as List? ?? [])
             .map((e) => VoiceNote.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList();
-        skipped = (data['skipped'] as List? ?? []).whereType<String>().toSet();
         reminder = data['reminder'] == true;
         bedHour = (data['bedHour'] as int? ?? 23).clamp(0, 23);
         bedMinute = (data['bedMinute'] as int? ?? 0).clamp(0, 59);
         fallingAsleepMinutes = (data['fallingAsleepMinutes'] as int? ?? 20)
             .clamp(0, 120);
+      }
+      if (usesSqlite &&
+          _remoteRevision != LocalDatabase.instance.remoteJournalRevision) {
+        await _readReviews();
       }
       ready = true;
       if (NativeExtras.available) {
@@ -144,20 +148,51 @@ class SleepJournal extends ChangeNotifier {
     _notify();
   }
 
+  void _applyReviews(Map<String, dynamic> data) {
+    entries = (data['entries'] as List? ?? [])
+        .map((e) => SleepEntry.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+    comments = Map<String, dynamic>.from(data['comments'] as Map? ?? {});
+    sleepEstimates = Map<String, dynamic>.from(
+      data['sleepEstimates'] as Map? ?? {},
+    );
+    sleepTimezones = Map<String, dynamic>.from(
+      data['sleepTimezones'] as Map? ?? {},
+    );
+    skipped = (data['skipped'] as List? ?? []).whereType<String>().toSet();
+  }
+
+  Future<void> _readReviews() async {
+    final db = LocalDatabase.instance;
+    final revision = db.remoteJournalRevision;
+    _applyReviews(await db.sleepReviews());
+    _remoteRevision = revision;
+  }
+
+  Future<void> refreshSyncedReviews() async {
+    if (!usesSqlite ||
+        !ready ||
+        _remoteRevision == LocalDatabase.instance.remoteJournalRevision) {
+      return;
+    }
+    try {
+      await _readReviews();
+    } catch (_) {
+      error = appStrings.sleepDiaryReadError;
+    }
+    _notify();
+  }
+
   Future<void> _persist() async {
     if (!ready) throw StateError(appStrings.sleepDiaryUnavailable);
     if (usesSqlite) {
       final db = LocalDatabase.instance;
       await db.setSetting('journal', {
-        'skipped': skipped.toList(),
         'reminder': reminder,
         'bedHour': bedHour,
         'bedMinute': bedMinute,
         'fallingAsleepMinutes': fallingAsleepMinutes,
         'goals': goals.toJson(),
-        'sleepEstimates': sleepEstimates,
-        'comments': comments,
-        'sleepTimezones': sleepTimezones,
       });
       _notify();
       return;
@@ -182,26 +217,26 @@ class SleepJournal extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> saveEntry(SleepEntry entry, {String? comment}) async {
+  Future<void> saveEntry(
+    SleepEntry entry, {
+    String? comment,
+    Map<String, Object?>? firstEstimate,
+  }) async {
     if (!ready) throw StateError(appStrings.sleepDiaryUnavailable);
-    final previousComments = Map<String, dynamic>.from(comments);
-    if (comment != null) {
-      if (comment.trim().isEmpty) {
-        comments.remove(entry.occurrenceId);
-      } else {
-        comments[entry.occurrenceId] = comment.trim();
-      }
-    }
+    final id = entry.occurrenceId;
+    final previousComment = comments[id];
+    final trimmed = comment?.trim();
     final previousEntry = entries
         .where((e) => e.occurrenceId == entry.occurrenceId)
         .firstOrNull;
     final previousZone = sleepTimezones[entry.occurrenceId];
-    final estimate = sleepEstimates[entry.occurrenceId];
+    final previousEstimate = sleepEstimates[entry.occurrenceId];
+    final estimate = previousEstimate ?? firstEstimate;
     final latency = estimate is Map
         ? estimate['fallingAsleepMinutes'] as int?
         : null;
     final bedtime = SleepGoals.estimatedBedtime(entry.bedAt, latency ?? 0);
-    sleepTimezones[entry.occurrenceId] = {
+    final zone = {
       'bedAt': entry.bedAt.millisecondsSinceEpoch,
       'bedtimeAt': bedtime.millisecondsSinceEpoch,
       'wakeAt': entry.wokeAt.millisecondsSinceEpoch,
@@ -224,21 +259,39 @@ class SleepJournal extends ChangeNotifier {
     final old = entries;
     try {
       if (usesSqlite) {
-        await LocalDatabase.instance.put(
-          'sleep',
-          entry.occurrenceId,
-          entry.toJson(),
-          entry.wokeAt.millisecondsSinceEpoch,
-        );
+        await LocalDatabase.instance.saveSleepReview(entry.toJson(), {
+          'timeZone': zone,
+          if (trimmed != null) 'comment': trimmed.isEmpty ? null : trimmed,
+          'estimate': ?firstEstimate,
+        });
       }
+      if (trimmed != null) {
+        if (trimmed.isEmpty) {
+          comments.remove(id);
+        } else {
+          comments[id] = trimmed;
+        }
+      }
+      sleepTimezones[id] = zone;
+      if (estimate != null) sleepEstimates[id] = estimate;
       entries = [
         ...entries.where((e) => e.occurrenceId != entry.occurrenceId),
         entry,
       ];
-      await _persist();
+      if (usesSqlite) {
+        _notify();
+      } else {
+        await _persist();
+      }
     } catch (_) {
+      if (usesSqlite) rethrow;
       entries = old;
-      comments = previousComments;
+      if (previousEstimate == null) sleepEstimates.remove(id);
+      if (previousComment == null) {
+        comments.remove(id);
+      } else {
+        comments[id] = previousComment;
+      }
       if (previousZone == null) {
         sleepTimezones.remove(entry.occurrenceId);
       } else {
@@ -251,10 +304,17 @@ class SleepJournal extends ChangeNotifier {
   Future<void> skip(String occurrence) => skipAll([occurrence]);
 
   Future<void> skipAll(Iterable<String> occurrences) async {
+    if (!ready) throw StateError(appStrings.sleepDiaryUnavailable);
     final old = Set<String>.from(skipped);
-    skipped.addAll(occurrences);
+    final ids = occurrences.toSet();
+    skipped.addAll(ids);
     try {
-      await _persist();
+      if (usesSqlite) {
+        await LocalDatabase.instance.saveJournalDetails(ids, {'skipped': true});
+        _notify();
+      } else {
+        await _persist();
+      }
     } catch (_) {
       skipped = old;
       rethrow;

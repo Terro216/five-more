@@ -31,6 +31,7 @@ void main() {
     WidgetTester tester, {
     required FakeAlarmGateway gateway,
     List<Alarm> alarms = const [_morning],
+    List<AlarmEvent> events = const [],
     DeviceAlarmCheck? check,
     double width = 390,
     double textScale = 1,
@@ -46,7 +47,11 @@ void main() {
     final controller = AlarmController(
       gateway: gateway,
       storage: MemoryAlarmStorage()
-        ..snapshot = AlarmSnapshot(alarms: alarms, deviceCheck: check),
+        ..snapshot = AlarmSnapshot(
+          alarms: alarms,
+          events: events,
+          deviceCheck: check,
+        ),
       now: () => DateTime(2026, 10, 23, 6),
     );
     addTearDown(controller.dispose);
@@ -101,6 +106,32 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('today snooze label is centered in its card at large text size', (
+    tester,
+  ) async {
+    await showHome(
+      tester,
+      gateway: FakeAlarmGateway(),
+      width: 320,
+      textScale: 2,
+      events: [
+        AlarmEvent(
+          eventId: 'one',
+          alarmId: _morning.id,
+          occurrenceId: 'wake',
+          type: 'snoozed',
+          at: DateTime(2026, 10, 23, 5),
+        ),
+      ],
+    );
+    final label = find.text('Переносы сегодня: 1');
+    await tester.scrollUntilVisible(label, 160);
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(label).dx, 160);
+    expect(tester.widget<Text>(label).textAlign, TextAlign.center);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   for (final enabled in [false, true]) {
     testWidgets('quick time carries its draft into settings ($enabled)', (
       tester,
@@ -117,6 +148,16 @@ void main() {
         width: 320,
         textScale: 1.5,
       );
+      tester.view.viewPadding = const FakeViewPadding(
+        left: 8,
+        right: 8,
+        top: 24,
+        bottom: 34,
+      );
+      tester.view.padding = tester.view.viewPadding;
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewPadding);
+      addTearDown(tester.view.resetViewInsets);
       final calls = gateway.scheduleCalls.length;
       final time = find.byKey(const ValueKey('alarm-time-morning'));
       await tester.scrollUntilVisible(time, 160);
@@ -126,7 +167,15 @@ void main() {
       await tester.pumpAndSettle();
       final hour = find.byKey(const ValueKey('time-hour-input'));
       final minute = find.byKey(const ValueKey('time-minute-input'));
+      final actions = find.byKey(const ValueKey('full-alarm-settings'));
+      expect(tester.getBottomRight(actions).dy, lessThanOrEqualTo(844 - 34));
+      expect(actions.hitTestable(), findsOneWidget);
       await tester.enterText(hour, '08');
+      tester.view.padding = const FakeViewPadding(left: 8, right: 8, top: 24);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+      await tester.pumpAndSettle();
+      expect(tester.getBottomRight(actions).dy, lessThanOrEqualTo(844 - 300));
+      expect(actions.hitTestable(), findsOneWidget);
       await tester.enterText(minute, '');
       await tester.pump();
       final settings = find.byKey(const ValueKey('full-alarm-settings'));

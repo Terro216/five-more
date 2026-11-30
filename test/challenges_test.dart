@@ -54,15 +54,36 @@ void main() {
   });
 
   group('Stroop questions', () {
-    test('word and ink differ and only the ink is accepted', () {
+    test('advanced rounds independently draw targets and colored options', () {
       for (final difficulty in ChallengeDifficulty.values) {
-        for (var seed = 0; seed < 100; seed += 1) {
-          final question = generateStroopQuestion(Random(seed), difficulty);
+        final advanced = difficulty.index >= ChallengeDifficulty.hard.index;
+        final random = Random(42);
+        final pairs = <(StroopTarget, StroopTarget)>{};
+        var differentInk = false;
+        StroopTarget? previous;
+        for (var round = 0; round < 200; round++) {
+          final question = generateStroopQuestion(random, difficulty);
+          final names = question.choices.map((choice) => choice.name).toList();
+          final inks = question.choices.map((choice) => choice.ink).toSet();
+          expect(names.toSet(), inks);
+          expect(inks.length, [3, 4, 6, 8][difficulty.index]);
+          expect(names.length, inks.length);
           expect(question.ink, isNot(question.word));
-          expect(question.choices.toSet().length, question.choices.length);
-          expect(question.choices.where(question.accepts), [question.ink]);
-          expect(question.accepts(question.word), isFalse);
+          expect(names.where(question.accepts), [
+            question.target == StroopTarget.ink ? question.ink : question.word,
+          ]);
+          differentInk |= question.choices.any(
+            (choice) => choice.name != choice.ink,
+          );
+          if (previous != null) pairs.add((previous, question.target));
+          previous = question.target;
         }
+        final targets = advanced ? StroopTarget.values : [StroopTarget.ink];
+        expect(pairs, {
+          for (final a in targets)
+            for (final b in targets) (a, b),
+        });
+        expect(differentInk, advanced);
       }
     });
   });

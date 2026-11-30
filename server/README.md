@@ -15,7 +15,7 @@ cannot be restored. Session tokens expire after 90 days and can be revoked.
 Keys and tokens are not logged. Only token/recovery hashes are stored by the API.
 The phone stores its token in Android secure storage or iOS Keychain.
 
-The server **can read statistics and audio**. TLS protects transport; a separate
+The server **can read statistics, diary entries and audio**. TLS protects transport; a separate
 server key encrypts record payloads and audio files at rest. This is not
 end-to-end encryption. Account IDs, event timestamps, revision metadata and
 public passkey material remain readable in SQLite. Host access together with
@@ -24,8 +24,8 @@ the server key gives access to the payloads. No tracking SDK is configured.
 Audio is denied by default. Set `FIVE_MORE_AUDIO_ACCOUNT_ID` to the exact account
 ID after that account has been created. No client flag, first-registration rule,
 or recovery request grants this permission. The permitted account must also
-enable the audio switch in the app. Other accounts upload only event and sleep
-records. Disabling uploads does not delete existing server copies. Removing a
+enable the audio switch in the app. Any account can opt into sleep diary sync
+separately from ratings. Disabling uploads does not delete existing server copies. Removing a
 voice note queues its server deletion even with the upload switch off.
 
 Local history remains associated with one account after logout, preventing an
@@ -97,6 +97,11 @@ Limits return errors without discarding the local copy.
   (`bedSource`, `wakeSource`). Manual times are not measured sleep. Separate
   nights are explicit. This is the boundary for a future Health Atlas adapter;
   no automatic PDW sharing is enabled.
+- Each `journal` record belongs to one occurrence. It holds the optional
+  text note, skipped rating, original sleep estimate and recorded clock offsets.
+  Devices with diary sync enabled read these records from
+  `GET /v1/changes?journal_only=true&cursor=…` using an independent cursor.
+  Older clients can still edit ratings without overwriting diary notes.
 - `note`: UUID `.m4a` filename, creation time and duration in seconds. Audio
   bytes live in private encrypted files and are downloaded only on playback.
 

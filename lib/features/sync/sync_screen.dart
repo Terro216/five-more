@@ -99,7 +99,9 @@ class _SyncScreenState extends State<SyncScreen> {
     builder: (context, _) => Scaffold(
       appBar: AppBar(title: Text(context.strings.syncLabel)),
       body: ListView(
-        padding: const EdgeInsets.all(20),
+        padding:
+            MediaQuery.paddingOf(context).copyWith(top: 0) +
+            const EdgeInsets.all(20),
         children: [
           if (kIsWeb)
             Text(context.strings.syncIsAvailableInTheMobileApp)
@@ -198,6 +200,15 @@ class _SyncScreenState extends State<SyncScreen> {
               onChanged: _working
                   ? null
                   : (value) => _run(() => sync.setEnabled(value)),
+            ),
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              title: Text(context.strings.sleepDiary),
+              subtitle: Text(context.strings.journalSyncScope),
+              value: sync.journalEnabled,
+              onChanged: _working || !sync.enabled
+                  ? null
+                  : (value) => _run(() => sync.setJournalEnabled(value)),
             ),
             if (sync.audioAllowed)
               SwitchListTile.adaptive(

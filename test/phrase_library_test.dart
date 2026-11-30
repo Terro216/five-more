@@ -57,7 +57,7 @@ class _TestPhraseLibrary extends PhraseLibrary {
 
 void main() {
   testWidgets(
-    'quote settings show partial success and only request banter after its switch',
+    'quote settings show partial success and only request banter when selected',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(320, 640);
@@ -102,8 +102,7 @@ void main() {
       }
 
       await tap('Фразы для зеркального текста');
-      final banter = find.widgetWithText(SwitchListTile, 'Пацанские цитаты');
-      expect(tester.widget<SwitchListTile>(banter).onChanged, isNull);
+      expect(find.text('Только пацанские'), findsNothing);
       await tap('Скачивать цитаты');
       expect(hosts, isEmpty);
       await tap('Пополнить запас');
@@ -114,11 +113,11 @@ void main() {
       );
       expect(hosts, isNot(contains(QuoteSource.banter.host)));
       hosts.clear();
-      await tap('Пацанские цитаты');
+      await tap('Только пацанские');
       expect(hosts, isEmpty);
       await tap('Пополнить запас');
       expect(hosts, List.filled(4, QuoteSource.banter.host));
-      expect(find.text('Цитат офлайн — 2'), findsOneWidget);
+      expect(find.text('Цитат офлайн — 1'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     },
@@ -197,11 +196,11 @@ void main() {
     final library = PhraseLibrary();
     addTearDown(library.dispose);
     await library.setEnabled(true);
-    expect(library.banterEnabled, isFalse);
+    expect(library.selection, QuoteSelection.regular);
     expect((await library.refresh(client: client)).added, 3);
     expect(requests, isNot(contains(QuoteSource.banter.host)));
 
-    await library.setBanterEnabled(true);
+    await library.setSelection(QuoteSelection.mixed);
     requests.clear();
     final more = await library.refresh(client: client);
     expect(more.added, 1);
@@ -211,7 +210,7 @@ void main() {
     final reopened = PhraseLibrary();
     addTearDown(reopened.dispose);
     await reopened.load();
-    expect(reopened.banterEnabled, isTrue);
+    expect(reopened.selection, QuoteSelection.mixed);
     expect(reopened.availableCount, 4);
     expect(
       (await reopened.refresh(client: client)).state,
@@ -224,7 +223,7 @@ void main() {
     final banter = picked.firstWhere((q) => q.text == _banterText);
     expect(banter.credit!.link.toString(), 'https://quotes.to.digital/4040');
 
-    await reopened.setBanterEnabled(false);
+    await reopened.setSelection(QuoteSelection.regular);
     expect(reopened.availableCount, 3);
     for (var seed = 0; seed < 10; seed++) {
       expect(
@@ -232,7 +231,7 @@ void main() {
         isNot(_banterText),
       );
     }
-    await reopened.setBanterEnabled(true);
+    await reopened.setSelection(QuoteSelection.mixed);
     expect(reopened.availableCount, 4);
   });
 
@@ -264,6 +263,57 @@ void main() {
       expect(requests, 3);
     },
   );
+
+  test('streetwise-only rotates offline, excludes legacy sources and keeps a growing collection', () async {
+    final source = QuoteSource.banter;
+    final credit = QuoteCredit(
+      source: source,
+      title: 'Пацанская цитата',
+      link: Uri.https(source.host, '/1'),
+    );
+    SharedPreferences.setMockInitialValues({
+      'phrases.enabled': true,
+      'phrases.banter': true,
+      'phrases.cache': [_bookText],
+      'phrases.quotes.v2': jsonEncode({
+        source.name: {
+          'quotes': [
+            for (var n = 0; n < 190; n++)
+              {'text': 'Брат держит слово номер $n', 'credit': credit.toJson()},
+          ],
+        },
+      }),
+    });
+    final initial = PhraseLibrary();
+    await initial.load();
+    expect(initial.selection, QuoteSelection.mixed);
+    await initial.setSelection(QuoteSelection.banterOnly);
+    final library = PhraseLibrary();
+    await library.load();
+    expect(library.availableCount, 190);
+    final transport = MockClient((request) async {
+      expect(request.url.host, source.host);
+      return _response(jsonEncode({'quote': _banterText, 'id': 4040}));
+    });
+    addTearDown(transport.close);
+    expect((await library.refresh(client: transport)).added, 1);
+    var previous = '';
+    for (var i = 0; i < 250; i++) {
+      final question = library.next(
+        Random(i),
+        ChallengeDifficulty.medium,
+        previous: previous,
+      );
+      expect(question.credit?.source, source);
+      expect(question.text, isNot(previous));
+      previous = question.text;
+    }
+    final extreme = library.next(Random(2), ChallengeDifficulty.extreme);
+    expect(extreme.text.length, greaterThanOrEqualTo(55));
+    expect(extreme.credit, isNull);
+    await library.setSelection(QuoteSelection.regular);
+    expect(library.availableCount, 1);
+  });
 
   for (final ring in [false, true]) {
     test(

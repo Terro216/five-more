@@ -39,6 +39,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _journal.addListener(_journalChanged);
+    SyncService.instance.addListener(_syncChanged);
     unawaited(_journal.load());
     NativeExtras.channel.setMethodCallHandler((call) async {
       if (call.method == 'bedtimeOpened') await _checkBedtimeOpen();
@@ -48,6 +49,10 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
 
   void _journalChanged() {
     if (mounted) setState(() {});
+  }
+
+  void _syncChanged() {
+    if (!SyncService.instance.busy) unawaited(_journal.refreshSyncedReviews());
   }
 
   @override
@@ -67,6 +72,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     NativeExtras.channel.setMethodCallHandler(null);
     _journal.removeListener(_journalChanged);
+    SyncService.instance.removeListener(_syncChanged);
     _journal.dispose();
     super.dispose();
   }
@@ -405,24 +411,28 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
           ),
         ],
       ),
-      body: controller.loading
-          ? const Center(child: CircularProgressIndicator())
-          : Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 700),
-                child: switch (_tab) {
-                  0 => _today(),
-                  1 => _challenges(),
-                  2 => BedtimeScreen(journal: _journal),
-                  _ => HistoryView(
-                    archive: true,
-                    events: controller.events,
-                    journal: _journal,
-                    now: controller.now,
-                  ),
-                },
+      body: SafeArea(
+        top: false,
+        bottom: false,
+        child: controller.loading
+            ? const Center(child: CircularProgressIndicator())
+            : Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 700),
+                  child: switch (_tab) {
+                    0 => _today(),
+                    1 => _challenges(),
+                    2 => BedtimeScreen(journal: _journal),
+                    _ => HistoryView(
+                      archive: true,
+                      events: controller.events,
+                      journal: _journal,
+                      now: controller.now,
+                    ),
+                  },
+                ),
               ),
-            ),
+      ),
     ),
   );
 
@@ -503,6 +513,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
               child: _InfoCard(
                 icon: Icons.snooze_rounded,
                 title: appStrings.snoozesToday(todaySnoozes),
+                centered: true,
               ),
             ),
           if (controller.alarms.isNotEmpty) ...[
@@ -1052,11 +1063,13 @@ class _InfoCard extends StatelessWidget {
     required this.title,
     this.text = '',
     this.color,
+    this.centered = false,
   });
   final IconData icon;
   final String title;
   final String text;
   final Color? color;
+  final bool centered;
   @override
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.all(16),
@@ -1068,19 +1081,24 @@ class _InfoCard extends StatelessWidget {
       ),
     ),
     child: Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: centered
+          ? CrossAxisAlignment.center
+          : CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.only(top: 2),
+          padding: EdgeInsets.only(top: centered ? 0 : 2),
           child: Icon(icon, color: color ?? context.palette.morning, size: 21),
         ),
         const SizedBox(width: 12),
         Expanded(
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: centered
+                ? CrossAxisAlignment.center
+                : CrossAxisAlignment.start,
             children: [
               Text(
                 title,
+                textAlign: centered ? TextAlign.center : TextAlign.start,
                 style: TextStyle(
                   color: color ?? context.palette.morning,
                   fontSize: 13,
@@ -1101,6 +1119,8 @@ class _InfoCard extends StatelessWidget {
             ],
           ),
         ),
+        if (centered)
+          const SizedBox(width: 33), // Balance the leading icon and spacing.
       ],
     ),
   );

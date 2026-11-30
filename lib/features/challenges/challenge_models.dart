@@ -228,7 +228,21 @@ SequenceBoard generateSequenceBoard(
   );
 }
 
-enum ChallengeInk { red, blue, yellow, green, purple }
+enum ChallengeInk {
+  red,
+  blue,
+  yellow,
+  green,
+  purple,
+  skyBlue,
+  orange,
+  teal,
+  pink,
+}
+
+enum StroopTarget { ink, word }
+
+typedef StroopChoice = ({ChallengeInk name, ChallengeInk ink});
 
 extension ChallengeInkLabel on ChallengeInk {
   String get label => switch (this) {
@@ -237,6 +251,10 @@ extension ChallengeInkLabel on ChallengeInk {
     ChallengeInk.yellow => appStrings.yellow,
     ChallengeInk.green => appStrings.green,
     ChallengeInk.purple => appStrings.purple,
+    ChallengeInk.skyBlue => appStrings.skyBlue,
+    ChallengeInk.orange => appStrings.orange,
+    ChallengeInk.teal => appStrings.teal,
+    ChallengeInk.pink => appStrings.pink,
   };
 }
 
@@ -244,14 +262,17 @@ class StroopQuestion {
   StroopQuestion({
     required this.word,
     required this.ink,
-    required List<ChallengeInk> choices,
+    required this.target,
+    required List<StroopChoice> choices,
   }) : choices = List.unmodifiable(choices);
 
   final ChallengeInk word;
   final ChallengeInk ink;
-  final List<ChallengeInk> choices;
+  final StroopTarget target;
+  final List<StroopChoice> choices;
 
-  bool accepts(ChallengeInk candidate) => candidate == ink;
+  bool accepts(ChallengeInk candidate) =>
+      candidate == (target == StroopTarget.ink ? ink : word);
 }
 
 StroopQuestion generateStroopQuestion(
@@ -261,15 +282,39 @@ StroopQuestion generateStroopQuestion(
   final count = switch (difficulty) {
     ChallengeDifficulty.easy => 3,
     ChallengeDifficulty.medium => 4,
-    ChallengeDifficulty.hard || ChallengeDifficulty.extreme => 5,
+    ChallengeDifficulty.hard => 6,
+    ChallengeDifficulty.extreme => 8,
   };
-  final colors = ChallengeInk.values.toList()..shuffle(random);
+  final advanced = difficulty.index >= ChallengeDifficulty.hard.index;
+  final colors =
+      (advanced
+              ? ChallengeInk.values
+              : const [
+                  ChallengeInk.red,
+                  ChallengeInk.blue,
+                  ChallengeInk.yellow,
+                  ChallengeInk.green,
+                  ChallengeInk.purple,
+                ])
+          .toList()
+        ..shuffle(random);
   final choices = colors.take(count).toList();
-  // Always different: recognizing the word alone must never solve this task.
   final ink = choices[0];
   final word = choices[1];
   choices.shuffle(random);
-  return StroopQuestion(word: word, ink: ink, choices: choices);
+  final target = advanced && random.nextBool()
+      ? StroopTarget.word
+      : StroopTarget.ink;
+  final labelInks = choices.toList();
+  if (advanced) labelInks.shuffle(random);
+  return StroopQuestion(
+    word: word,
+    ink: ink,
+    target: target,
+    choices: [
+      for (var i = 0; i < count; i++) (name: choices[i], ink: labelInks[i]),
+    ],
+  );
 }
 
 /// The stored phrase is ordinary text; only its visual presentation is mirrored.

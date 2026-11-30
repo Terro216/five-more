@@ -48,8 +48,13 @@ class QuoteDownloader {
     ],
   ];
 
-  Future<QuoteBatch> fetch(QuoteSource source, DateTime now) async {
-    final day = now.millisecondsSinceEpoch ~/ Duration.millisecondsPerDay;
+  Future<QuoteBatch> fetch(
+    QuoteSource source,
+    DateTime now, {
+    int page = 0,
+  }) async {
+    final day =
+        now.millisecondsSinceEpoch ~/ Duration.millisecondsPerDay + page;
     final List<Future<List<MirrorTextQuestion>> Function()> requests =
         switch (source) {
           QuoteSource.englishWikiquote => [
@@ -276,7 +281,7 @@ class QuoteDownloader {
       url,
       abortTrigger: abort.future,
     )..followRedirects = false;
-    const agent = 'FiveMore/0.9.0 (https://github.com/Terro216/five-more)';
+    const agent = 'FiveMore/0.10.0 (https://github.com/Terro216/five-more)';
     if (url.host == QuoteSource.wikiquote.host ||
         url.host == QuoteSource.englishWikiquote.host) {
       request.headers[browser ? 'Api-User-Agent' : 'User-Agent'] = agent;

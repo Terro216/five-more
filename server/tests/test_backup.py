@@ -51,6 +51,9 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(self.client.post("/v1/sync", headers=self.headers, json={"records": [self.payload]}).status_code, 200)
 
     def test_isolated_restore_preserves_login_history_and_audio_with_separate_key(self):
+        data = {"occurrenceId": "night", "at": 1793200000000, "comment": "Synthetic diary entry"}
+        diary = {"kind": "journal", "id": "night", "revision": 0, "deleted": False, "data": data}
+        self.assertEqual(self.client.post("/v1/sync", headers=self.headers, json={"records": [diary]}).status_code, 200)
         expected = self.client.get("/v1/bootstrap", headers=self.headers).json()
         summary = self.client.get("/v1/summary", headers=self.headers).json()
         snapshot = self.snapshot()
@@ -60,6 +63,8 @@ class BackupTest(unittest.TestCase):
         restore(self.archive, snapshot["id"], destination, self.key)
         with TestClient(create_app(replace(self.config, directory=destination))) as client:
             self.assertEqual(client.get("/v1/bootstrap", headers=self.headers).json(), expected)
+            diary_page = client.get("/v1/changes?journal_only=true", headers=self.headers).json()
+            self.assertEqual(diary_page["records"][0]["data"], data)
             self.assertEqual(client.get("/v1/summary", headers=self.headers).json(), summary)
             self.assertEqual(client.get("/v1/audio/" + self.note, headers=self.headers).content, self.audio)
         for path in self.archive.rglob("*"):
