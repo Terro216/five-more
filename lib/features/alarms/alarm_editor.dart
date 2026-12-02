@@ -18,6 +18,7 @@ import '../challenges/challenge_models.dart';
 import '../challenges/challenge_screen.dart';
 import '../challenges/phrase_settings.dart';
 import '../challenges/physical_tasks.dart';
+import 'alarm_schedule_notice.dart';
 import 'background_editor.dart';
 
 class AlarmEditor extends StatefulWidget {
@@ -196,6 +197,9 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
       }
       if (!mounted) return;
       setState(() => _allowPop = true);
+      if (enable || widget.alarm?.enabled != true) {
+        showScheduledAlarmNotice(context, result, widget.controller.now);
+      }
       Navigator.of(context).pop(true);
     } else {
       setState(() {
@@ -947,6 +951,11 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
           onChanged: (v) =>
               setState(() => _draft = _draft.copyWith(volumeRampSeconds: v)),
         ),
+        if (widget.controller.device.platform == 'android')
+          Text(
+            context.strings.alarmVolumeFloorHint,
+            style: TextStyle(color: context.palette.muted),
+          ),
         SwitchListTile.adaptive(
           title: Text(appStrings.vibration),
           value: _draft.vibration,

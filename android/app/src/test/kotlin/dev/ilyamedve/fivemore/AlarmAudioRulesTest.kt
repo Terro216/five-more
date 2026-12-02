@@ -17,7 +17,8 @@ class AlarmAudioRulesTest {
     }
     @Test fun callWinsOverRampAndQuietWithoutChangingBudget() {
         assertEquals(0f, AlarmAudioRules.level(1000, 0, 30000, null, true), 0.001f)
-        assertEquals(0.4f, AlarmAudioRules.level(1000, 0, 30000, null, false), 0.001f)
+        assertEquals(0.3f, AlarmAudioRules.level(1000, 0, 30000, null, false), 0.001f)
+        assertEquals(0.08f, AlarmAudioRules.level(0, 10, 30000, null, false), 0.001f)
         assertEquals(1f, AlarmAudioRules.level(1000, 0, 0, null, false), 0.001f)
         assertEquals(0.5f, AlarmAudioRules.level(1000, 0, 0, 1250, false), 0.001f)
     }

@@ -212,7 +212,7 @@ class AlarmController extends ChangeNotifier {
       if (!result.ok) return result;
       saved = alarm.copyWith(
         nextAt: result.nextAt,
-        clearNextAt: !alarm.enabled,
+        clearNextAt: !alarm.enabled || result.nextAt == null,
       );
     }
     final index = _alarms.indexWhere((item) => item.id == saved.id);

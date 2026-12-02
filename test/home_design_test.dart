@@ -7,6 +7,7 @@ import 'package:five_more/features/alarms/alarm_home.dart';
 import 'package:five_more/features/alarms/device_check_screen.dart';
 import 'package:five_more/features/challenges/challenge_models.dart';
 import 'package:five_more/features/challenges/challenge_screen.dart';
+import 'package:five_more/l10n/strings.dart';
 import 'package:five_more/models/alarm.dart';
 import 'package:five_more/models/device_alarm_check.dart';
 import 'package:five_more/services/alarm_storage.dart';
@@ -72,6 +73,66 @@ void main() {
     );
     await tester.pumpAndSettle();
     return controller;
+  }
+
+  testWidgets(
+    'enabling a later alarm shows its confirmed time and disabling clears the notice',
+    (tester) async {
+      final gateway = FakeAlarmGateway()
+        ..nextScheduleTime = DateTime(2026, 10, 23, 9, 47);
+      final controller = await showHome(
+        tester,
+        gateway: gateway,
+        alarms: [
+          _morning,
+          const Alarm(id: 'later', hour: 10, minute: 0, enabled: false),
+        ],
+      );
+      final toggle = find.byKey(const ValueKey('alarm-toggle-later'));
+      await tester.scrollUntilVisible(toggle, 150);
+      await Scrollable.ensureVisible(tester.element(toggle), alignment: .4);
+      await tester.pumpAndSettle();
+      expect(toggle.hitTestable(), findsOneWidget);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(controller.nextAlarm(controller.now)?.id, _morning.id);
+      final notice = find.widgetWithText(
+        SnackBar,
+        'Будильник на ${appClock(9, 47)} сработает через 3 ч 47 мин.',
+      );
+      expect(notice, findsOneWidget);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(notice, findsNothing);
+      gateway.rejectSchedule = true;
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('сработает через'), findsNothing);
+      expect(find.text('Разрешение не предоставлено'), findsWidgets);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  for (final supported in [true, false]) {
+    testWidgets(
+      'full editor hands off a countdown only for a scheduled alarm ($supported)',
+      (tester) async {
+        final gateway = FakeAlarmGateway()
+          ..supported = supported
+          ..nextScheduleTime = DateTime(2026, 10, 23, 6, 25);
+        await showHome(tester, gateway: gateway, alarms: const []);
+        await tester.tap(find.byKey(const ValueKey('add-alarm')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('save-alarm')));
+        await tester.pumpAndSettle();
+        expect(find.byType(AlarmEditor), findsNothing);
+        expect(
+          find.textContaining('сработает через 25 мин.'),
+          supported ? findsOneWidget : findsNothing,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
   }
 
   testWidgets('first screen keeps the alarm controls clear of the add action', (

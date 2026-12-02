@@ -12,7 +12,7 @@ object AlarmAudioRules {
     fun level(elapsed: Long, rampSeconds: Int, quietRemaining: Long, returningElapsed: Long?, callActive: Boolean): Float {
         if (callActive) return 0f
         val ramp = if (rampSeconds <= 0) 1f else (0.08f + 0.92f * elapsed.coerceAtLeast(0L) / (rampSeconds * 1000f)).coerceAtMost(1f)
-        val quiet = if (quietRemaining > 0L) 0.4f else 1f
+        val quiet = if (quietRemaining > 0L) 0.3f else 1f
         val returning = returningElapsed?.let { (it.coerceAtLeast(0L) / RETURN_MS.toFloat()).coerceAtMost(1f) } ?: 1f
         return minOf(ramp, quiet) * returning
     }

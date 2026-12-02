@@ -22,6 +22,7 @@ import '../sleep/sleep_review.dart';
 import '../sleep/sleep_reviews.dart';
 import '../sync/sync_screen.dart';
 import 'alarm_editor.dart';
+import 'alarm_schedule_notice.dart';
 import 'device_check_screen.dart';
 import 'ringing_screen.dart';
 
@@ -102,8 +103,11 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
         clearOneShotAt: true,
       ),
     );
-    if (mounted) {
-      if (!result.ok) _message(result.error ?? appStrings.couldntChangeTheTime);
+    if (!mounted) return;
+    if (result.ok) {
+      showScheduledAlarmNotice(context, result, controller.now);
+    } else {
+      _message(result.error ?? appStrings.couldntChangeTheTime);
     }
   }
 
@@ -212,7 +216,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
   }
 
   void _message(String text) {
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
@@ -223,8 +227,13 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
       return;
     }
     final result = await controller.setEnabled(alarm, value);
-    if (!result.ok && mounted) {
+    if (!mounted) return;
+    if (!result.ok) {
       _message(result.error ?? appStrings.couldntUpdateTheAlarmLabel);
+    } else if (value) {
+      showScheduledAlarmNotice(context, result, controller.now);
+    } else {
+      ScaffoldMessenger.of(context).clearSnackBars();
     }
   }
 
@@ -551,13 +560,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
 
   Widget _nextCard(Alarm alarm, DateTime now) {
     final nextAt = controller.nextTime(alarm, now);
-    final duration = nextAt.difference(now);
-    final totalMinutes = (duration.inSeconds / 60).ceil().clamp(0, 10000000);
-    final hours = totalMinutes ~/ 60;
-    final minutes = totalMinutes % 60;
-    final left = hours > 0
-        ? appStrings.hoursMinutes(hours, minutes.toString().padLeft(2, '0'))
-        : appStrings.minutesShort(minutes);
+    final left = alarmCountdown(nextAt, now);
     final time = Text(
       appClock(nextAt.hour, nextAt.minute),
       style: TextStyle(

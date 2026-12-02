@@ -117,6 +117,7 @@
   "qrCodeRegistered": "QR code registered",
   "qrLocationHint": "Try a code in the bathroom or kitchen",
   "fadeInDuration": "Fade-in duration",
+  "alarmVolumeFloorHint": "While an alarm rings, the phone’s alarm volume is temporarily raised to at least halfway.",
   "s": "s",
   "vibration": "Vibration",
   "systemAlarmSound": "System alarm sound",
@@ -226,6 +227,13 @@
     }
   },
   "nextAlarmIn": "Next alarm in {duration}",
+  "alarmScheduledIn": "Your {time} alarm will ring in {duration}.",
+  "@alarmScheduledIn": {
+    "placeholders": {
+      "time": {"type": "String"},
+      "duration": {"type": "String"}
+    }
+  },
   "@nextAlarmIn": {
     "placeholders": {
       "duration": {

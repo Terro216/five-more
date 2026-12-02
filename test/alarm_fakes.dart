@@ -35,6 +35,7 @@ class MemoryAlarmStorage implements AlarmStorage {
 class FakeAlarmGateway implements AlarmGateway {
   bool supported = true;
   bool rejectSchedule = false;
+  DateTime? nextScheduleTime;
   final nativeAlarms = <String, Alarm>{};
   final scheduleCalls = <Alarm>[];
   final cancelCalls = <String>[];
@@ -73,7 +74,7 @@ class FakeAlarmGateway implements AlarmGateway {
       return const AlarmResult(ok: false, error: 'Разрешение не предоставлено');
     }
     final next = alarm.enabled
-        ? alarm.nextOccurrence(DateTime(2026, 10, 13, 20))
+        ? nextScheduleTime ?? alarm.nextOccurrence(DateTime(2026, 10, 13, 20))
         : null;
     nativeAlarms[alarm.id] = alarm.copyWith(
       nextAt: next,

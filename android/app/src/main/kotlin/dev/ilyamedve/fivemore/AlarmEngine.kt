@@ -219,7 +219,7 @@ class AlarmEngine(private val context: Context) {
         // Suppression prevents the UI's resume/poll path restarting this same sound.
         silencedAlarmIds.add(id)
         safetyError = "emergency_state_not_saved"
-        context.stopService(Intent(context, AlarmRingingService::class.java))
+        stopPlayback()
         // A different queued alarm can continue if its state remains readable.
         try { refreshService() } catch (_: Exception) { }
     }
@@ -373,7 +373,7 @@ class AlarmEngine(private val context: Context) {
             // A fresh successful store read is required; read failure leaves existing audio alone.
             AlarmSafety.stopRecoveredPlaybackIfIdle(
                 hasRingingAlarm = { ringing() != null },
-                stopPlayback = { context.stopService(Intent(context, AlarmRingingService::class.java)) },
+                stopPlayback = ::stopPlayback,
             )
         } catch (_: Exception) {
             failure = "schedule_failed"
@@ -440,10 +440,16 @@ class AlarmEngine(private val context: Context) {
         }
     }
 
+    private fun stopPlayback() {
+        context.stopService(Intent(context, AlarmRingingService::class.java))
+        // A killed service may never receive onDestroy after a snooze or dismissal.
+        AlarmVolumeGuard(context).restore()
+    }
+
     private fun refreshService() {
         UpcomingAlarmNotification.refresh(context)
         if (ringing() == null) {
-            context.stopService(Intent(context, AlarmRingingService::class.java))
+            stopPlayback()
         } else {
             val intent = Intent(context, AlarmRingingService::class.java)
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)

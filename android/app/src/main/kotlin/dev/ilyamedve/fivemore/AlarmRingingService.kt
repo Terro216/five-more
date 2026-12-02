@@ -38,6 +38,8 @@ class AlarmRingingService : Service() {
     private var returnStarted: Long? = null
     private var returnFrom = 0f
     private var lastLevel = 0f
+    private val volumeGuard by lazy { AlarmVolumeGuard(this) }
+    private var nextVolumeCheck = 0L
     private val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
     private fun callActive(): Boolean = getSystemService(AudioManager::class.java).mode in setOf(
@@ -61,6 +63,10 @@ class AlarmRingingService : Service() {
             val returnProgress = returnStarted?.let { ((now - it) / AlarmAudioRules.RETURN_MS.toFloat()).coerceIn(0f, 1f) } ?: 1f
             val level = if (call) 0f else minOf(target, returnFrom + (target - returnFrom) * returnProgress)
             try { player?.setVolume(level, level) } catch (_: IllegalStateException) { }
+            if (!AlarmRules.isPreviewId(id) && (now >= nextVolumeCheck || call != previousCall)) {
+                nextVolumeCheck = now + 1_000L
+                if (call || player == null) volumeGuard.restore() else volumeGuard.enforce()
+            }
             val shouldVibrate = !call && alarm.optBoolean("vibration", true) && now - soundStarted >= 5_000L
             if (shouldVibrate != vibrating) {
                 if (shouldVibrate) vibration.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 500, 650, 500, 1500), 0), attributes)
@@ -184,6 +190,8 @@ class AlarmRingingService : Service() {
     }
 
     private fun startSound(alarm: JSONObject) {
+        nextVolumeCheck = 0L
+        if (AlarmRules.isPreviewId(alarm.getString("id"))) volumeGuard.restore()
         val now = SystemClock.elapsedRealtime()
         // Service/Flutter restarts never restart the ramp. Across a boot, return
         // full sound conservatively; wall-clock changes cannot extend it.
@@ -236,6 +244,7 @@ class AlarmRingingService : Service() {
         currentId = null
         handler.removeCallbacksAndMessages(null)
         stopSound()
+        volumeGuard.restore()
         wakeLock?.let { if (it.isHeld) it.release() }
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()

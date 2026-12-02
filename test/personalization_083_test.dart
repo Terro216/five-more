@@ -334,7 +334,9 @@ void main() {
     testWidgets(
       'quick Done enables a disabled alarm only after native success ($reject)',
       (tester) async {
-        final gateway = FakeAlarmGateway()..rejectSchedule = reject;
+        final gateway = FakeAlarmGateway()
+          ..rejectSchedule = reject
+          ..nextScheduleTime = _now.add(const Duration(minutes: 6));
         final controller = await _open(
           tester,
           gateway,
@@ -357,6 +359,10 @@ void main() {
         expect(gateway.scheduleCalls.single.enabled, isTrue);
         expect(controller.alarms.single.enabled, !reject);
         expect(controller.alarms.single.minute, reject ? 30 : 41);
+        expect(
+          find.textContaining('сработает через 6 мин.'),
+          reject ? findsNothing : findsOneWidget,
+        );
         if (reject) {
           expect(find.text('Разрешение не предоставлено'), findsWidgets);
         }
