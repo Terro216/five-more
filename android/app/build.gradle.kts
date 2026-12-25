@@ -8,6 +8,15 @@ plugins {
 // CI may opt into debug signing, but a normal release must never fall back to it.
 val releaseKeyPath = System.getenv("ANDROID_KEYSTORE_PATH")
 val allowDebugSigning = System.getenv("FIVE_MORE_ALLOW_DEBUG_SIGNING") == "true"
+val isDevelopmentBuild = allowDebugSigning && releaseKeyPath == null
+// A one-off phone check cannot update an older dev install signed by
+// another key. Give it its own slot without changing the normal variants.
+val isolatedCandidate = System.getenv("FIVE_MORE_ISOLATED_CANDIDATE") == "true"
+if (isolatedCandidate) {
+    require(isDevelopmentBuild && !System.getenv("FIVE_MORE_DEVELOPMENT_KEYSTORE").isNullOrBlank()) {
+        "An isolated candidate requires development signing with a dedicated keystore"
+    }
+}
 
 android {
     namespace = "dev.ilyamedve.fivemore"
@@ -43,10 +52,24 @@ android {
         }
     }
 
+    // Even a machine whose default debug certificate matches the early pilot
+    // must not produce an in-place update with development signing.
+    if (isDevelopmentBuild) {
+        val resources = if (isolatedCandidate) "src/candidate/res" else "src/development/res"
+        sourceSets.getByName("release").res.srcDir(resources)
+        System.getenv("FIVE_MORE_DEVELOPMENT_KEYSTORE")?.let { developmentStore ->
+            signingConfigs.getByName("debug").storeFile = file(developmentStore)
+        }
+    }
+
     buildTypes {
         release {
+            if (isDevelopmentBuild) {
+                applicationIdSuffix = if (isolatedCandidate) ".development.qa" else ".development"
+                versionNameSuffix = "-dev"
+            }
             signingConfig = signingConfigs.getByName(
-                if (allowDebugSigning && releaseKeyPath == null) "debug" else "release"
+                if (isDevelopmentBuild) "debug" else "release"
             )
         }
     }

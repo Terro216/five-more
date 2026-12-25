@@ -22,6 +22,66 @@ object AlarmRules {
     fun ringingSinceAfterFire(previousState: String, previousSince: Long, now: Long): Long =
         if (previousState == "ringing" && previousSince > 0L) previousSince else now
 
+    // Ordering and elapsed ring time are independent. Wall clock corrections
+    // and rewriting a record (e.g. quiet mode) must not rotate a live queue.
+    fun ringOrder(previousState: String, previousOrder: Long, lastOrder: Long, now: Long): Long =
+        if (previousState == "ringing" && previousOrder > 0L) previousOrder
+        else maxOf(now, lastOrder + 1)
+
+    data class RingPosition(val id: String, val order: Long) : Comparable<RingPosition> {
+        override fun compareTo(other: RingPosition): Int =
+            compareValuesBy(this, other, { isPreviewId(it.id) }, { it.order }, { it.id })
+    }
+
+    // nextAt is the persisted deadline, including zero for an active ring.
+    // A boot/retry can arrange playback later without changing that record.
+    data class Registration(
+        val occurrence: String,
+        val nextAt: Long,
+        val triggerAt: Long = nextAt,
+        val generation: Int? = null,
+    ) {
+        fun matches(current: String, deadline: Long): Boolean =
+            current.isNotBlank() && occurrence == current && nextAt > 0L && nextAt == deadline
+
+        fun acceptsFire(
+            currentOccurrence: String, currentDeadline: Long, currentGeneration: Int,
+            state: String, preview: Boolean, now: Long, latest: Registration?,
+        ): Boolean {
+            if (occurrence.isBlank() || occurrence != currentOccurrence || nextAt != currentDeadline) return false
+            if (triggerAt <= 0L || now + 1_000L < triggerAt) return false
+            if (state !in listOf("scheduled", "ringing", "snoozed")) return false
+            if (latest != null && latest != this) return false
+            // Legacy intents have only the original deadline. They cannot
+            // authorize a separate playback trigger.
+            if (generation == null) return triggerAt == nextAt
+            if (generation != currentGeneration) return false
+            if (triggerAt == nextAt) return true
+            return !preview && (state == "ringing" ||
+                (state == "snoozed" && nextAt > 0L && nextAt <= triggerAt))
+        }
+    }
+
+    /** A verified wake-up already has a durable identity and budget. Do not
+     * depend on another write to resume it, even with no free storage. */
+    fun rearm(
+        state: String, preview: Boolean, storedAt: Long, triggerAt: Long,
+        persistDeadline: (Long) -> Unit, register: (Long) -> Unit,
+    ) {
+        val activeReal = !preview && (state == "ringing" || state == "snoozed")
+        if (triggerAt != storedAt && !activeReal) persistDeadline(triggerAt)
+        register(triggerAt)
+    }
+
+    private val nfcDigestPattern = Regex("[0-9a-f]{64}")
+    fun validNfcDigest(value: String) = nfcDigestPattern.matches(value)
+
+    fun exitKind(type: String, mode: String): String? = when (type) {
+        "dismissed" -> if (mode == "normal") "normal" else "challenge"
+        "emergency_dismissed" -> "emergency"
+        else -> null
+    }
+
     /** Real alarms, including naps, stop only through an explicit action. */
     fun automaticStopDelay(alarmId: String, ringingSince: Long, now: Long): Long? =
         if (isPreviewId(alarmId)) (PREVIEW_RING_LIMIT_MS - (now - ringingSince))
@@ -46,7 +106,8 @@ object AlarmRules {
             return RecoveryPlan(RecoveryAction.REARM, now + 2_000L)
         }
         if (state !in setOf("scheduled", "snoozed")) return RecoveryPlan(RecoveryAction.IGNORE)
-        if (state == "scheduled" && clockChanged && !preview && !oneShot) return RecoveryPlan(RecoveryAction.NEXT_OCCURRENCE)
+        if (state == "scheduled" && clockChanged && !preview && !oneShot &&
+            now - nextAt !in 0L..MISSED_ALARM_GRACE_MS) return RecoveryPlan(RecoveryAction.NEXT_OCCURRENCE)
         if (nextAt > now) return RecoveryPlan(RecoveryAction.REARM, nextAt)
         // Snoozing is part of an already started wake-up, not a missed schedule.
         if (state == "snoozed" && !preview) return RecoveryPlan(RecoveryAction.REARM, now + 2_000L)
@@ -60,7 +121,7 @@ object AlarmRules {
         val difficulty = if (arguments.containsKey("difficulty")) arguments["difficulty"] else "medium"
         val escalation = if (arguments.containsKey("escalateOnSnooze")) arguments["escalateOnSnooze"] else false
         val movingSnooze = if (arguments.containsKey("moveSnoozeButton")) arguments["moveSnoozeButton"] else false
-        val validKind = kind is String && kind in setOf("math", "memory", "stroop", "sequence", "mirror", "captcha", "qr", "shake", "maze", "flags", "mixed")
+        val validKind = kind is String && kind in setOf("math", "memory", "stroop", "sequence", "mirror", "captcha", "qr", "nfc", "shake", "maze", "flags", "mixed")
         val validDifficulty = difficulty is String && difficulty in setOf("easy", "medium", "hard", "extreme")
         if (fromStoredConfiguration) return ChallengeOptions(
             if (validKind) kind as String else "math",

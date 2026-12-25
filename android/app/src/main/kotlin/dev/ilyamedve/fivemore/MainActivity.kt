@@ -18,6 +18,8 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var extras: ExtrasBridge? = null
+    private var nfc: NfcTagReader? = null
+    private var archive: ArchiveWriter? = null
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
@@ -25,11 +27,21 @@ class MainActivity : FlutterActivity() {
     }
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        archive?.result(requestCode, resultCode, data)
         extras?.fileResult(requestCode, resultCode, data)
     }
-    override fun onDestroy() { extras?.dispose(); super.onDestroy() }
+    override fun onPause() {
+        nfc?.pause()
+        super.onPause()
+    }
+    override fun onDestroy() {
+        nfc?.pause()
+        archive?.close()
+        extras?.dispose()
+        super.onDestroy()
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
-        if (AlarmEngine(this).ringing() != null) enableWakeScreen()
+        if (runCatching { AlarmEngine(this).ringing() != null }.getOrDefault(false)) enableWakeScreen()
         super.onCreate(savedInstanceState)
     }
 
@@ -37,7 +49,7 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.getBooleanExtra("bedtime", false)) extras?.bedtimeOpened()
-        if (AlarmEngine(this).ringing() != null) enableWakeScreen()
+        if (runCatching { AlarmEngine(this).ringing() != null }.getOrDefault(false)) enableWakeScreen()
     }
 
     private fun enableWakeScreen() {
@@ -59,6 +71,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        nfc = NfcTagReader(this, MethodChannel(messenger, "five_more/nfc"))
+        archive = ArchiveWriter(this, MethodChannel(messenger, "five_more/export"))
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "five_more/language").setMethodCallHandler { call, result ->
             try {
                 when (call.method) {
@@ -81,8 +96,9 @@ class MainActivity : FlutterActivity() {
                 val id = args["id"] as? String ?: ""
                 when (call.method) {
                     "schedule" -> result.success(engine.schedule(args))
-                    "cancel" -> result.success(engine.cancel(id))
-                    "snooze" -> result.success(engine.snooze(id, (args["minutes"] as? Number)?.toInt()))
+                    "cancel" -> result.success(engine.cancel(id, remove = args["remove"] == true))
+                    "snooze" -> result.success(engine.snooze(id, args["occurrenceId"] as? String ?: "",
+                        (args["generation"] as? Number)?.toInt() ?: -1, (args["minutes"] as? Number)?.toInt()))
                     "quiet" -> result.success(engine.quiet(id, args["occurrenceId"] as? String ?: "", (args["generation"] as? Number)?.toInt() ?: -1))
                     "dismiss" -> result.success(engine.dismiss(id, emergency = args["emergency"] == true, occurrenceId = args["occurrenceId"] as? String, generation = (args["generation"] as? Number)?.toInt()))
                     "getSnoozedAlarms" -> result.success(engine.getSnoozedAlarms())
@@ -214,12 +230,13 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        nfc?.resume()
         val engine = AlarmEngine(this)
-        engine.reschedule(skipRinging = true)
-        val ringing = engine.ringing() != null
+        engine.reschedule(skipRinging = true, resume = true)
+        val ringing = runCatching { engine.ringing() != null }.getOrElse { return }
         updateWakeScreen(ringing)
         if (ringing) {
-            startForegroundService(Intent(this, AlarmRingingService::class.java))
+            engine.startPlayback()
         } else {
             // Recovery may just have resolved an expired stored occurrence.
             stopService(Intent(this, AlarmRingingService::class.java))

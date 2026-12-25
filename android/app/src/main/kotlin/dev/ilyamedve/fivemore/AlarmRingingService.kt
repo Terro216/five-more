@@ -27,6 +27,13 @@ import org.json.JSONObject
 class AlarmRingingService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
+    private var preparing: MediaPlayer? = null
+    private var mixSnapshot: JSONObject? = null
+    private var mixRevision = -1L
+    private var currentBoot = -1
+    private val preparationTimeout = Runnable { preparing?.let(::failedSource) }
+    private var sources = emptyList<Uri>()
+    private var nextSource = 0
     private var wakeLock: PowerManager.WakeLock? = null
     private var currentOccurrence: String? = null
     private var currentId: String? = null
@@ -49,11 +56,21 @@ class AlarmRingingService : Service() {
     private val mixAudio = object : Runnable {
         override fun run() {
             val id = currentId ?: return
-            val alarm = AlarmStore(this@AlarmRingingService).get(id) ?: return
-            if (alarm.optString("state") != "ringing" || alarm.optString("occurrenceId") != currentOccurrence || alarm.optInt("snoozesUsed") != currentGeneration) return
+            // Re-read only after a state change such as Quiet. A failed
+            // read cannot prove that the current player should be stopped.
+            if (mixRevision != AlarmStore.revision) {
+                val latest = runCatching { AlarmStore(this@AlarmRingingService).get(id) }.getOrNull()
+                if (latest != null) {
+                    if (latest.optString("state") != "ringing" || latest.optString("occurrenceId") != currentOccurrence ||
+                        latest.optInt("snoozesUsed") != currentGeneration) return
+                    mixSnapshot = latest
+                    mixRevision = AlarmStore.revision
+                }
+            }
+            val alarm = mixSnapshot ?: return
             val now = SystemClock.elapsedRealtime()
             val call = callActive()
-            val remaining = AlarmEngine(this@AlarmRingingService).quietRemaining(alarm)
+            val remaining = AlarmAudioRules.remaining(now, alarm.optLong("quietDeadline"), alarm.optInt("quietBoot", -1), currentBoot)
             val quiet = remaining > 0L
             if ((previousCall && !call) || (previousQuiet && !quiet)) {
                 returnStarted = now
@@ -62,13 +79,13 @@ class AlarmRingingService : Service() {
             val target = AlarmAudioRules.level(now - soundStarted, alarm.optInt("volumeRampSeconds", 10), remaining, null, call)
             val returnProgress = returnStarted?.let { ((now - it) / AlarmAudioRules.RETURN_MS.toFloat()).coerceIn(0f, 1f) } ?: 1f
             val level = if (call) 0f else minOf(target, returnFrom + (target - returnFrom) * returnProgress)
-            try { player?.setVolume(level, level) } catch (_: IllegalStateException) { }
+            if (lastLevel != level) runCatching { player?.setVolume(level, level) }
             if (!AlarmRules.isPreviewId(id) && (now >= nextVolumeCheck || call != previousCall)) {
                 nextVolumeCheck = now + 1_000L
                 if (call || player == null) volumeGuard.restore() else volumeGuard.enforce()
             }
             val shouldVibrate = !call && alarm.optBoolean("vibration", true) && now - soundStarted >= 5_000L
-            if (shouldVibrate != vibrating) {
+            if (shouldVibrate != vibrating) runCatching {
                 if (shouldVibrate) vibration.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 500, 650, 500, 1500), 0), attributes)
                 else vibration.cancel()
                 vibrating = shouldVibrate
@@ -76,7 +93,8 @@ class AlarmRingingService : Service() {
             lastLevel = level
             previousCall = call
             previousQuiet = quiet
-            handler.postDelayed(this, 100L)
+            val adjusting = returnProgress < 1f || now - soundStarted < alarm.optInt("volumeRampSeconds", 10) * 1000L
+            handler.postDelayed(this, if (adjusting) 100L else 250L)
         }
     }
     private val renewWakeLock = object : Runnable {
@@ -99,7 +117,7 @@ class AlarmRingingService : Service() {
         super.onCreate()
         val channel = NotificationChannel(CHANNEL_ID, appText(R.string.alarm), NotificationManager.IMPORTANCE_HIGH).apply {
             description = appText(R.string.ringing_alarms_and_wake_up_controls)
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             // Sound is controlled by the service; channel defaults must not play it twice.
             setSound(null, null)
             enableVibration(false)
@@ -123,17 +141,39 @@ class AlarmRingingService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val alarm = AlarmEngine(this).ringing()
+        val engine = AlarmEngine(this)
+        val alarm = runCatching { engine.ringing() }.getOrElse {
+            // A transient read error does not mean an existing ring ended.
+            if (currentOccurrence != null) return START_STICKY
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (alarm == null) {
             stopSelf()
             return START_NOT_STICKY
         }
-        val notification = notification(alarm)
-        if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        else startForeground(NOTIFICATION_ID, notification)
+        try {
+            val notification = notification(alarm)
+            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            else startForeground(NOTIFICATION_ID, notification)
+        } catch (_: Exception) {
+            engine.retryPlayback()
+            if (currentOccurrence != null) return START_STICKY
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        ArchiveWriter.interruptForAlarm()
+        ExtrasBridge.interruptForAlarm()
+        // A preview preempted by a real alarm may have expired while waiting.
+        if (AlarmRules.isPreviewId(alarm.getString("id")) &&
+            System.currentTimeMillis() - alarm.optLong("ringingSince") >= AlarmRules.PREVIEW_RING_LIMIT_MS) {
+            expirePreview(alarm)
+            return START_NOT_STICKY
+        }
         if (currentOccurrence != alarm.optString("occurrenceId") || currentGeneration != alarm.optInt("snoozesUsed")) {
             currentOccurrence = alarm.optString("occurrenceId")
             currentId = alarm.getString("id")
+            playbackAlarmId = currentId
             currentGeneration = alarm.optInt("snoozesUsed")
             handler.removeCallbacksAndMessages(null)
             stopSound()
@@ -141,52 +181,73 @@ class AlarmRingingService : Service() {
             renewWakeLock.run()
             startSound(alarm)
             AlarmRules.automaticStopDelay(alarm.getString("id"), alarm.optLong("ringingSince"), System.currentTimeMillis())?.let { remaining ->
-                handler.postDelayed({
-                    val id = currentId ?: return@postDelayed
-                    AlarmEngine(this).dismiss(id, timedOut = true)
-                }, remaining)
+                handler.postDelayed({ expirePreview(alarm) }, remaining)
             }
         }
         return START_STICKY
     }
 
+    // A delayed callback belongs to the original preview, never the new head.
+    private fun expirePreview(alarm: JSONObject) {
+        AlarmEngine(this).dismiss(
+            alarm.getString("id"), timedOut = true,
+            occurrenceId = alarm.getString("occurrenceId"), generation = alarm.optInt("snoozesUsed"),
+        )
+    }
+
     private fun notification(alarm: JSONObject): Notification {
         val id = alarm.getString("id")
+        val occurrence = alarm.getString("occurrenceId")
+        val generation = alarm.optInt("snoozesUsed")
+        val actionKey = "${Uri.encode(id)}/${Uri.encode(occurrence)}/$generation"
         val open = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java)
                 .setData(Uri.parse("fivemore://ring/${Uri.encode(id)}"))
                 .putExtra("alarmId", id)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val neutral = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_alarm_notification)
+            .setContentTitle(if (AlarmRules.isPreviewId(id)) appText(R.string.test_alarm)
+                else appText(R.string.alarm_for_time, alarmClockLabel(alarm.optInt("hour"), alarm.optInt("minute"))))
+            .setContentText(appText(R.string.alarm_ringing))
+            .setContentIntent(open)
+            .setCategory(Notification.CATEGORY_ALARM)
+            .setOngoing(true)
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_alarm_notification)
             .setContentTitle(if (AlarmRules.isPreviewId(id)) appText(R.string.test_alarm) else alarm.optString("title").ifBlank { appText(R.string.alarm_for_time, alarmClockLabel(alarm.optInt("hour"), alarm.optInt("minute"))) })
             .setContentText(if (alarm.optString("dismissalMode", "challenge") == "normal") appText(R.string.alarm_ringing) else appText(R.string.open_the_challenge_to_dismiss_the_alarm))
             .setCategory(Notification.CATEGORY_ALARM)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOngoing(true)
+            .setOnlyAlertOnce(currentOccurrence == occurrence && currentGeneration == generation)
             .setAutoCancel(false)
             .setContentIntent(open)
             .setFullScreenIntent(open, true)
+        // Keep the same fenced actions before unlock without exposing the title.
+        fun addAction(action: Notification.Action) {
+            neutral.addAction(action)
+            builder.addAction(action)
+        }
         if (alarm.optString("dismissalMode", "challenge") == "normal") {
             val stop = PendingIntent.getBroadcast(this, 0,
                 Intent(this, AlarmReceiver::class.java).setAction(AlarmEngine.ACTION_DISMISS)
-                    .setData(Uri.parse("fivemore://dismiss/${Uri.encode(id)}"))
-                    .putExtra("alarmId", id).putExtra("occurrenceId", alarm.optString("occurrenceId")),
+                    .setData(Uri.parse("fivemore://dismiss/$actionKey"))
+                    .putExtra("alarmId", id).putExtra("occurrenceId", occurrence).putExtra("generation", generation),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            builder.addAction(Notification.Action.Builder(null, appText(R.string.dismiss), stop).build())
-        } else builder.addAction(Notification.Action.Builder(null, appText(R.string.wake_up), open).build())
+            addAction(Notification.Action.Builder(null, appText(R.string.dismiss), stop).build())
+        } else addAction(Notification.Action.Builder(null, appText(R.string.wake_up), open).build())
         if (!alarm.optBoolean("moveSnoozeButton") && alarm.optInt("snoozedMinutes", alarm.optInt("snoozesUsed") * alarm.optInt("snoozeMinutes", 5)) < alarm.optInt("snoozeBudgetMinutes", alarm.optInt("maxSnoozes", 3) * alarm.optInt("snoozeMinutes", 5))) {
             val snooze = PendingIntent.getBroadcast(this, 0,
                 Intent(this, AlarmReceiver::class.java).setAction(AlarmEngine.ACTION_SNOOZE)
-                    .setData(Uri.parse("fivemore://snooze/${Uri.encode(id)}"))
-                    .putExtra("alarmId", id)
-                    .putExtra("occurrenceId", alarm.optString("occurrenceId")),
+                    .setData(Uri.parse("fivemore://snooze/$actionKey"))
+                    .putExtra("alarmId", id).putExtra("occurrenceId", occurrence).putExtra("generation", generation),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val remaining = alarm.optInt("snoozeBudgetMinutes", alarm.optInt("maxSnoozes", 3) * alarm.optInt("snoozeMinutes", 5)) - alarm.optInt("snoozedMinutes", alarm.optInt("snoozesUsed") * alarm.optInt("snoozeMinutes", 5))
-            builder.addAction(Notification.Action.Builder(null, appText(R.string.snooze_minutes, minOf(alarm.optInt("snoozeMinutes", 5), remaining)), snooze).build())
+            addAction(Notification.Action.Builder(null, appText(R.string.snooze_minutes, minOf(alarm.optInt("snoozeMinutes", 5), remaining)), snooze).build())
         }
-        return builder.build()
+        return builder.setPublicVersion(neutral.build()).build()
     }
 
     private fun startSound(alarm: JSONObject) {
@@ -195,7 +256,9 @@ class AlarmRingingService : Service() {
         val now = SystemClock.elapsedRealtime()
         // Service/Flutter restarts never restart the ramp. Across a boot, return
         // full sound conservatively; wall-clock changes cannot extend it.
-        val currentBoot = AlarmEngine(this).bootCount()
+        currentBoot = AlarmEngine(this).bootCount()
+        mixSnapshot = alarm
+        mixRevision = AlarmStore.revision
         soundStarted = if (currentBoot >= 0 && alarm.optInt("ringBoot", -1) == currentBoot)
             alarm.optLong("ringStartedElapsed", now - 60_000L) else now - 60_000L
         previousCall = callActive()
@@ -204,44 +267,91 @@ class AlarmRingingService : Service() {
         lastLevel = 0f
         // Device ringtone can be inaccessible before unlock, so a bundled sound is mandatory.
         val selected = try { ExtrasBridge.soundUri(this, alarm.optString("sound", "system")) } catch (_: Exception) { null }
-        val uris = listOfNotNull(
+        sources = listOfNotNull(
             selected,
             RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
             Uri.parse("android.resource://$packageName/${R.raw.alarm_tone}"),
-        )
-        for (uri in uris) {
-            val candidate = MediaPlayer()
-            try {
-                candidate.setAudioAttributes(attributes)
-                candidate.setDataSource(this, uri)
-                candidate.isLooping = true
-                val initialVolume = AlarmAudioRules.level(now - soundStarted, alarm.optInt("volumeRampSeconds", 10),
-                    AlarmEngine(this).quietRemaining(alarm), null, callActive())
-                candidate.setVolume(initialVolume, initialVolume)
-                candidate.prepare()
-                candidate.start()
-                player = candidate
-                break
-            } catch (_: Exception) {
-                candidate.release()
-            }
-        }
+        ).distinct()
+        nextSource = 0
         mixAudio.run()
+        prepareSource()
+    }
+
+    // Only the active instance may advance the fallback chain. A callback
+    // from a superseded preview must not interfere with a real wake-up.
+    private fun failedSource(candidate: MediaPlayer) {
+        if (candidate !== preparing && candidate !== player) return
+        handler.removeCallbacks(preparationTimeout)
+        preparing = null
+        player = null
+        candidate.release()
+        prepareSource()
+    }
+
+    private fun prepareSource() {
+        val uri = sources.getOrNull(nextSource++)
+        if (uri == null) {
+            AlarmEngine.reportAudioFailure()
+            handler.postDelayed({
+                nextSource = 0
+                prepareSource()
+            }, 5_000L)
+            return
+        }
+        val candidate = runCatching { MediaPlayer() }.getOrNull()
+        if (candidate == null) {
+            prepareSource()
+            return
+        }
+        preparing = candidate
+        try {
+            candidate.setAudioAttributes(attributes)
+            candidate.setDataSource(this, uri)
+            candidate.isLooping = true
+            candidate.setOnErrorListener { failed, _, _ ->
+                failedSource(failed)
+                true
+            }
+            candidate.setOnCompletionListener { ended -> failedSource(ended) }
+            candidate.setOnPreparedListener { ready ->
+                if (ready !== preparing) return@setOnPreparedListener
+                handler.removeCallbacks(preparationTimeout)
+                try {
+                    if (!AlarmRules.isPreviewId(currentId.orEmpty()) && !callActive()) volumeGuard.enforce()
+                    ready.setVolume(lastLevel, lastLevel)
+                    ready.start()
+                    AlarmEngine.reportPlayerStarted()
+                    player = ready
+                    preparing = null
+                    nextVolumeCheck = 0L
+                } catch (_: Exception) {
+                    failedSource(ready)
+                }
+            }
+            handler.postDelayed(preparationTimeout, 2_500L)
+            candidate.prepareAsync()
+        } catch (_: Exception) {
+            failedSource(candidate)
+        }
     }
 
     private fun stopSound() {
+        mixSnapshot = null
+        preparing?.release()
+        preparing = null
         player?.let {
             try { it.stop() } catch (_: IllegalStateException) { }
             it.release()
         }
         player = null
-        vibration.cancel()
+        runCatching { vibration.cancel() }
         vibrating = false
     }
 
     override fun onDestroy() {
         currentOccurrence = null
         currentId = null
+        playbackAlarmId = null
         handler.removeCallbacksAndMessages(null)
         stopSound()
         volumeGuard.restore()
@@ -251,6 +361,8 @@ class AlarmRingingService : Service() {
     }
 
     companion object {
+        var playbackAlarmId: String? = null
+            private set
         const val CHANNEL_ID = "five_more_alarm_v1"
         const val NOTIFICATION_ID = 504
     }

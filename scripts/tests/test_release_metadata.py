@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from release_metadata import parse_version, require_newer, verify_identity
+from release_metadata import PERMISSIONS, parse_version, require_newer, verify_identity, verify_permissions
 
 
 class ReleaseSafetyTest(unittest.TestCase):
@@ -16,6 +16,32 @@ class ReleaseSafetyTest(unittest.TestCase):
 
     def verify(self, badging=None, certificate=None):
         verify_identity(badging or self.badging, certificate or self.certificate, '0.5.1', 6, 'abc123')
+
+    def test_final_manifest_includes_only_reviewed_permissions_and_sdk_ranges(self):
+        permissions = "\n".join(
+            f"uses-permission: name='{name}'" + (f" maxSdkVersion='{cap}'" if cap else '')
+            for name, cap in PERMISSIONS.items()
+        )
+        verify_permissions(permissions)
+        development = permissions.replace('fivemore.DYNAMIC_', 'fivemore.development.DYNAMIC_')
+        verify_permissions(development, development=True)
+        candidate = development.replace('development.DYNAMIC_', 'development.qa.DYNAMIC_')
+        verify_permissions(candidate, development=True, isolated_candidate=True)
+        with self.assertRaises(ValueError):
+            verify_permissions(candidate, development=True)
+        with self.assertRaises(ValueError):
+            verify_permissions(development, development=True, isolated_candidate=True)
+        for unexpected in (
+            development,
+            candidate,
+            permissions.replace(" maxSdkVersion='32'", ""),
+            permissions.replace("android.permission.NFC", "android.permission.READ_CALENDAR"),
+            permissions + "\nuses-permission-sdk-23: name='android.permission.ACCESS_COARSE_LOCATION'",
+            permissions + "\nuses-permission: name='android.permission.READ_CALL_LOG'",
+            '',
+        ):
+            with self.assertRaises(ValueError):
+                verify_permissions(unexpected)
 
     def test_version_code_is_explicit(self):
         self.assertEqual(parse_version('name: app\nversion: 0.5.1+6\n'), ('0.5.1', 6))

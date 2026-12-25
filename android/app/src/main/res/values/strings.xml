@@ -54,7 +54,7 @@
     <string name="check_bedtime_reminder_permissions_in_your_phone_settings">Check bedtime reminder permissions in your phone settings.</string>
     <string name="couldnt_restore_the_bedtime_reminder_turn_it_on">Couldn’t restore the bedtime reminder. Turn it on again.</string>
     <string name="time_to_wind_down">Time to wind down</string>
-    <string name="listen_to_your_morning_message_before_bed">Listen to your morning message before bed.</string>
+    <string name="listen_to_your_morning_message_before_bed">Listen to your morning message and head to bed.</string>
     <string name="upcoming_alarm">Upcoming alarm</string>
     <string name="upcoming_alarm_description">A countdown to your next alarm. Swipe to hide it until the next alarm or a time change.</string>
     <string name="time_until_alarm_swipe_to_hide">Time until alarm · swipe to hide</string>

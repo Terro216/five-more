@@ -51,6 +51,45 @@ def validate(tag):
     print(f'{tag}: Android versionCode {code}; release version checks passed')
 
 
+# Includes declarations merged from credential, scanner and platform libraries.
+# Check the built manifest so a plugin update cannot silently expand access.
+PERMISSIONS = {
+    'android.permission.' + name: None for name in (
+        'USE_EXACT_ALARM', 'POST_NOTIFICATIONS', 'USE_FULL_SCREEN_INTENT',
+        'RECEIVE_BOOT_COMPLETED', 'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+        'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_MEDIA_PLAYBACK', 'WAKE_LOCK',
+        'VIBRATE', 'MODIFY_AUDIO_SETTINGS', 'RECORD_AUDIO', 'CAMERA', 'NFC',
+        'INTERNET', 'USE_BIOMETRIC', 'USE_CREDENTIALS', 'CREDENTIAL_MANAGER_SET_ORIGIN',
+        'USE_FINGERPRINT', 'ACCESS_NETWORK_STATE',
+    )
+}
+PERMISSIONS['android.permission.SCHEDULE_EXACT_ALARM'] = '32'
+PERMISSIONS[PACKAGE + '.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'] = None
+
+
+def verify_permissions(permissions, *, development=False, isolated_candidate=False):
+    actual = {}
+    for line in permissions.splitlines():
+        if not line.strip().startswith('uses-permission'):
+            continue
+        name = re.search(r"\bname='([^']+)'", line)
+        limit = re.search(r"\bmaxSdkVersion='(\d+)'", line)
+        if not name or name[1] in actual or ('maxSdkVersion' in line and not limit):
+            raise ValueError('Unreadable or duplicate permission declaration')
+        actual[name[1]] = limit[1] if limit else None
+    expected = PERMISSIONS.copy()
+    if isolated_candidate and not development:
+        raise ValueError('An isolated candidate must use the development identity')
+    if development:
+        suffix = ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+        variant = ".development.qa" if isolated_candidate else ".development"
+        expected[PACKAGE + variant + suffix] = expected.pop(PACKAGE + suffix)
+    if actual != expected:
+        changed = sorted(k for k in actual.keys() | expected.keys()
+                         if k not in actual or k not in expected or actual[k] != expected[k])
+        raise ValueError(f'Unexpected APK permission changes: {changed}')
+
+
 def verify_identity(badging, certificate, version, code, expected_certificate):
     match = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", badging)
     if not match or match.groups() != (PACKAGE, str(code), version):
@@ -96,6 +135,7 @@ def package(apk, output):
     badging = run(str(build_tools / 'aapt'), 'dump', 'badging', str(apk.resolve()))
     expected = (ROOT / '.android-signing-certificate.sha256').read_text().strip()
     verify_identity(badging, certificate, version, code, expected)
+    verify_permissions(run(str(build_tools / 'aapt'), 'dump', 'permissions', str(apk.resolve())))
     output.mkdir(parents=True, exist_ok=True)
     name = f'five-more-{version}-universal.apk'
     target = output / name

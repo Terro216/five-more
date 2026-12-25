@@ -10,8 +10,59 @@ import java.time.ZoneId
 import java.util.TimeZone
 
 class AlarmRulesTest {
+    @Test fun registrationBindsBothOccurrenceAndDeadline() {
+        val confirmation = AlarmRules.Registration("first", 12000L)
+        assertTrue(confirmation.matches("first", 12000L))
+        assertFalse(confirmation.matches("first", 13000L))
+        assertFalse(confirmation.matches("second", 12000L))
+        assertFalse(AlarmRules.Registration("", 0L).matches("", 0L))
+    }
+
+    @Test fun nfcNeedsAnExactLowercaseSha256Fingerprint() {
+        assertEquals("nfc", AlarmRules.challengeOptions(mapOf("challengeKind" to "nfc"))?.kind)
+        val sha = "0123456789abcdef".repeat(4)
+        assertTrue(AlarmRules.validNfcDigest(sha))
+        for (wrong in listOf("", "00112233", sha.uppercase(), sha + "0", sha.dropLast(1), sha + "\n")) {
+            assertFalse(AlarmRules.validNfcDigest(wrong))
+        }
+    }
+
+    @Test fun exitKindDoesNotInferACorrectAnswerFromAnEmergency() {
+        assertEquals("normal", AlarmRules.exitKind("dismissed", "normal"))
+        assertEquals("challenge", AlarmRules.exitKind("dismissed", "challenge"))
+        assertEquals("emergency", AlarmRules.exitKind("emergency_dismissed", "challenge"))
+        assertNull(AlarmRules.exitKind("snoozed", "challenge"))
+        assertNull(AlarmRules.exitKind("missed", "normal"))
+    }
+
     private fun at(value: String): Long = Instant.parse(value).toEpochMilli()
     private val utc = TimeZone.getTimeZone("UTC")
+
+    @Test fun overlappingRealRingsStayInArrivalOrderThroughRecoveryAndClockChanges() {
+        val first = AlarmRules.ringOrder("scheduled", 0, 0, 1000)
+        val second = AlarmRules.ringOrder("scheduled", 0, first, 1000)
+        val third = AlarmRules.ringOrder("scheduled", 0, second, 500)
+        assertTrue(second > first)
+        assertTrue(third > second)
+        assertEquals(first, AlarmRules.ringOrder("ringing", first, third, 8000))
+        val refired = AlarmRules.ringOrder("snoozed", first, third, 800)
+        assertTrue(refired > third)
+        val queue = listOf(
+            AlarmRules.RingPosition("preview:test", 100),
+            AlarmRules.RingPosition("a", second),
+            AlarmRules.RingPosition("b", third),
+            AlarmRules.RingPosition("z", first),
+        )
+        for (copies in listOf(queue, queue.reversed())) {
+            assertEquals(listOf("z", "a", "b", "preview:test"), copies.sorted().map { it.id })
+        }
+    }
+
+    @Test fun rewritingOneOfTwoLegacyRingsDoesNotChangeTheHeadAtEqualTimes() {
+        val a = AlarmRules.RingPosition("a", 900)
+        val b = AlarmRules.RingPosition("b", 900)
+        assertEquals(listOf(a, b).minOrNull(), listOf(b, a).minOrNull())
+    }
 
     @Test fun legacyChallengeConfigurationDoesNotOptIntoEscalation() {
         val defaults = AlarmRules.challengeOptions(emptyMap<String, Any>())!!

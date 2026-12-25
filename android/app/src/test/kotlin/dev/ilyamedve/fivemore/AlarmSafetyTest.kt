@@ -6,6 +6,36 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class AlarmSafetyTest {
+    @Test fun failedRingWriteIsVisibleToThePlayerAndRetriedAsOneSnapshot() {
+        val recovery = AlarmSafety.WriteRecovery()
+        val previous = AlarmSafety.Snapshot("scheduled", "before")
+        val ringing = AlarmSafety.Snapshot("ringing", "before,fired")
+        assertThrows(IllegalStateException::class.java) {
+            recovery.persist(previous, ringing, liveRing = true) { false }
+        }
+        assertEquals(ringing, recovery.pending)
+        var forced = false
+        recovery.persist(ringing, ringing, liveRing = false) { retry ->
+            forced = retry
+            true
+        }
+        assertEquals(true, forced)
+        assertEquals(null, recovery.pending)
+    }
+
+    @Test fun failedSnoozeOrDismissNeverAdvancesThePendingSnapshot() {
+        val recovery = AlarmSafety.WriteRecovery()
+        val ringing = AlarmSafety.Snapshot("ringing", "fired")
+        for (next in listOf("snoozed", "dismissed")) {
+            assertThrows(IllegalStateException::class.java) {
+                recovery.persist(ringing, AlarmSafety.Snapshot(next, "fired,$next"), liveRing = false) {
+                    throw IllegalStateException("full")
+                }
+            }
+            assertEquals(ringing, recovery.pending)
+        }
+    }
+
     @Test fun backgroundClockRecoveryStopsAudioAfterResolvingTheLastExpiredPreview() {
         val now = 10_000_000L
         val recovery = AlarmRules.recoveryPlan(

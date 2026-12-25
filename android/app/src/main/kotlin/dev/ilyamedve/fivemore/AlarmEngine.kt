@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.nfc.NfcManager
 import android.media.AudioManager
 import android.os.Build
 import android.os.PowerManager
@@ -22,11 +23,17 @@ class AlarmEngine(private val context: Context) {
     private data class TestMetadata(val sourceId: String, val startedAt: Long, val dueAt: Long)
 
     fun status(): Map<String, Any?> {
+        val retrying = AlarmStore.hasPendingWrite
+        runCatching { store.retryPending() }
+        if (retrying && !AlarmStore.hasPendingWrite && safetyError == "alarm_history_pending") safetyError = null
         val alarms = store.alarms()
+        val exact = canSchedule()
+        val now = System.currentTimeMillis()
+        val configs = alarms.map { it.toMap() + ("scheduled" to (exact && confirmed(it, now))) }
         val result = mutableMapOf<String, Any?>(
             "platform" to "android",
             "supported" to true,
-            "exactAlarms" to canSchedule(),
+            "exactAlarms" to exact,
             "notifications" to notificationsEnabled(),
             "fullScreenIntent" to fullScreenAvailable(),
             "batteryOptimized" to !context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName),
@@ -36,9 +43,9 @@ class AlarmEngine(private val context: Context) {
             "powerMenuGuardActive" to PowerMenuProtection.active(context),
             "bootRecoverySupported" to true,
             "recoveryError" to (recoveryFailure ?: store.recoveryError),
-            "scheduledCount" to alarms.count { it.optBoolean("enabled") },
-            "alarms" to alarms.map { it.toMap() },
-            "error" to safetyError,
+            "scheduledCount" to configs.count { it["scheduled"] == true },
+            "alarms" to configs,
+            "error" to (safetyError ?: if (AlarmStore.hasPendingWrite) "alarm_history_pending" else null),
         )
         alarms.firstNotNullOfOrNull { alarm ->
             val id = alarm.optString("id")
@@ -53,6 +60,18 @@ class AlarmEngine(private val context: Context) {
         UpcomingAlarmNotification.refresh(context)
         return result
     }
+
+    private fun confirmed(alarm: JSONObject, now: Long): Boolean {
+        if (!alarm.optBoolean("enabled")) return false
+        if (alarm.optString("state") == "ringing") return true
+        return (registeredTrigger(alarm) ?: 0L) > now
+    }
+
+    private fun registeredTrigger(alarm: JSONObject): Long? =
+        registrations[alarm.getString("id")]?.takeIf {
+            it.generation == alarm.optInt("snoozesUsed") &&
+                it.matches(alarm.optString("occurrenceId"), alarm.optLong("nextAt"))
+        }?.triggerAt
 
     fun canSchedule(): Boolean = Build.VERSION.SDK_INT < 31 || manager.canScheduleExactAlarms()
 
@@ -96,11 +115,20 @@ class AlarmEngine(private val context: Context) {
         val oneShotAt = (arguments["oneShotAt"] as? Number)?.toLong() ?: 0L
         if (test == null && enabled && oneShotAt != 0L && (oneShotAt <= System.currentTimeMillis() || weekdays.isNotEmpty())) return fail("invalid_schedule")
         val order = (arguments["mixOrder"] as? List<*>)?.filterIsInstance<String>() ?: emptyList()
-        if (order.size > 12 || order.any { it !in setOf("math", "memory", "stroop", "sequence", "mirror", "captcha", "qr", "shake", "maze", "flags") }) return fail("invalid_challenge")
+        if (order.size > 12 || order.any { it !in setOf("math", "memory", "stroop", "sequence", "mirror", "captcha", "qr", "nfc", "shake", "maze", "flags") }) return fail("invalid_challenge")
         val qr = (arguments["qrValue"] as? String ?: "").take(2048)
         if (mode == "challenge" && (challenge.kind == "qr" || (challenge.kind == "mixed" && "qr" in order)) && qr.isBlank()) return fail("invalid_challenge")
+        val nfcDigest = (arguments["nfcDigest"] as? String).orEmpty()
+        if (nfcDigest.isNotEmpty() && !AlarmRules.validNfcDigest(nfcDigest)) return fail("invalid_challenge")
+        if (mode == "challenge" && (challenge.kind == "nfc" || (challenge.kind == "mixed" && "nfc" in order))) {
+            if (nfcDigest.isEmpty()) return fail("invalid_challenge")
+            if (enabled) {
+                val adapter = context.getSystemService(NfcManager::class.java)?.defaultAdapter ?: return fail("nfc_unsupported")
+                if (!adapter.isEnabled) return fail("nfc_disabled")
+            }
+        }
         val sound = arguments["sound"] as? String ?: "system"
-        try { ExtrasBridge.soundUri(context, sound) } catch (_: Exception) { return fail("sound_unavailable", context.appText(R.string.this_alarm_sound_is_unavailable_choose_it_again)) }
+        if (enabled) try { ExtrasBridge.soundUri(context, sound) } catch (_: Exception) { return fail("sound_unavailable", context.appText(R.string.this_alarm_sound_is_unavailable_choose_it_again)) }
         if (enabled && !canSchedule()) return fail("exact_alarm_permission")
         val alarm = JSONObject()
             .put("id", id).put("title", (arguments["title"] as? String ?: "").take(160))
@@ -115,7 +143,7 @@ class AlarmEngine(private val context: Context) {
             .put("escalateOnSnooze", challenge.escalateOnSnooze)
             .put("moveSnoozeButton", challenge.moveSnoozeButton)
             .put("oneShotAt", if (test == null) oneShotAt else 0L)
-            .put("mixOrder", JSONArray(order)).put("qrValue", qr)
+            .put("mixOrder", JSONArray(order)).put("qrValue", qr).put("nfcDigest", nfcDigest)
             .put("sound", sound).put("soundLabel", (arguments["soundLabel"] as? String ?: context.appText(R.string.system_alarm_sound)).take(80))
             .put("background", (arguments["background"] as? String ?: "").takeIf(BackgroundRules::validName) ?: "")
             .put("backgroundFrame", JSONObject(BackgroundRules.frame(arguments["backgroundFrame"])))
@@ -140,10 +168,9 @@ class AlarmEngine(private val context: Context) {
             } else {
                 store.put(old)
                 // FLAG_UPDATE_CURRENT may already have replaced the pending intent's extras.
-                if (old.optBoolean("enabled") && canSchedule()) {
-                    try { arm(old) } catch (_: Exception) { }
-                }
+                if (old.optBoolean("enabled")) tryArm(old)
             }
+            UpcomingAlarmNotification.refresh(context)
             return fail("schedule_failed", error.message)
         }
         silencedAlarmIds.remove(id)
@@ -152,42 +179,44 @@ class AlarmEngine(private val context: Context) {
     }
 
     /** Disable a schedule. An already ringing alarm must be resolved through the wake-up screen. */
-    fun cancel(id: String): Map<String, Any?> {
+    fun cancel(id: String, remove: Boolean = false): Map<String, Any?> {
         val alarm = store.get(id) ?: return mapOf("ok" to true)
         if (alarm.optString("state") in listOf("ringing", "snoozed")) return fail("alarm_active")
-        cancelPending(id)
         alarm.put("enabled", false).put("state", "disabled").put("nextAt", 0L)
-        store.put(alarm)
+        if (remove) store.remove(id) else store.put(alarm)
+        cancelPending(id)
         UpcomingAlarmNotification.refresh(context)
         return success(alarm)
     }
 
-    fun snooze(id: String, minutes: Int? = null): Map<String, Any?> {
-        val alarm = store.get(id) ?: return fail("not_found")
-        if (alarm.optString("state") != "ringing") return fail("not_ringing")
+    fun snooze(id: String, occurrence: String, generation: Int, minutes: Int? = null): Map<String, Any?> {
+        val alarm = ringing() ?: return fail("not_ringing")
+        if (alarm.optString("id") != id || alarm.optString("occurrenceId") != occurrence ||
+            alarm.optInt("snoozesUsed") != generation) return fail("not_ringing")
         val budget = alarm.optInt("snoozeBudgetMinutes", alarm.optInt("maxSnoozes", 3) * alarm.optInt("snoozeMinutes", 5))
         val spent = alarm.optInt("snoozedMinutes", alarm.optInt("snoozesUsed") * alarm.optInt("snoozeMinutes", 5))
         val chosen = minutes ?: minOf(alarm.optInt("snoozeMinutes", 5), budget - spent)
         val snooze = AlarmRules.nextBudgetSnooze(System.currentTimeMillis(), alarm.optInt("snoozesUsed"), spent, chosen, budget)
             ?: return fail("snooze_limit")
         if (!canSchedule()) return fail("exact_alarm_permission")
-        val previous = JSONObject(alarm.toString())
         alarm.put("snoozesUsed", snooze.used).put("snoozedMinutes", snooze.totalMinutes)
             .put("state", "snoozed")
             .put("nextAt", snooze.nextAt)
-        store.put(alarm)
+        // No state or budget change until both scheduling and persistence
+        // succeed. A stale broadcast is fenced by expectedAt and state.
         try {
             arm(alarm)
+            store.snooze(alarm)
         } catch (error: Exception) {
-            store.put(previous)
+            runCatching { cancelPending(id) }
             return fail("schedule_failed", error.message)
         }
-        store.event(alarm, "snoozed")
         refreshService()
         return success(alarm)
     }
 
     fun dismiss(id: String, emergency: Boolean = false, timedOut: Boolean = false, occurrenceId: String? = null, generation: Int? = null): Map<String, Any?> {
+        if (timedOut && !AlarmRules.isPreviewId(id)) return fail("invalid_test_id")
         if (emergency || timedOut) {
             return AlarmSafety.resolveOrSilence(
                 operation = { dismissPersisted(id, emergency, timedOut, occurrenceId, generation) },
@@ -202,14 +231,8 @@ class AlarmEngine(private val context: Context) {
         val alarm = store.get(id) ?: return fail("not_found")
         if (occurrenceId != null && (alarm.optString("occurrenceId") != occurrenceId || alarm.optInt("snoozesUsed") != generation)) return fail("not_ringing")
         if (alarm.optString("state") !in listOf("ringing", "snoozed")) return fail("not_ringing")
-        cancelPending(id)
         val type = if (timedOut) "timed_out" else if (emergency) "emergency_dismissed" else "dismissed"
-        if ((alarm.optJSONArray("weekdays")?.length() ?: 0) == 0 && !AlarmRules.isPreviewId(id)) {
-            store.finishOneShot(alarm, type)
-        } else {
-            store.event(alarm, type)
-            resolve(alarm)
-        }
+        resolve(alarm, type)
         refreshService()
         return success(alarm)
     }
@@ -219,36 +242,58 @@ class AlarmEngine(private val context: Context) {
         // Suppression prevents the UI's resume/poll path restarting this same sound.
         silencedAlarmIds.add(id)
         safetyError = "emergency_state_not_saved"
-        stopPlayback()
+        // Cancelling a queued preview or a snoozed alarm must never stop
+        // another real alarm's player, even if persistence has failed.
+        if (AlarmRingingService.playbackAlarmId == id) stopPlayback()
         // A different queued alarm can continue if its state remains readable.
         try { refreshService() } catch (_: Exception) { }
     }
 
     /** Receivers verify occurrence and due time so stale broadcasts cannot reset a budget. */
-    fun fire(id: String, occurrenceId: String, expectedAt: Long): Boolean {
+    fun fire(id: String, delivery: AlarmRules.Registration): Boolean {
         val alarm = store.get(id) ?: return false
-        if (!alarm.optBoolean("enabled") || alarm.optString("occurrenceId") != occurrenceId || alarm.optLong("nextAt") != expectedAt) return false
-        if (alarm.optString("state") !in listOf("scheduled", "snoozed", "ringing")) return false
+        if (!alarm.optBoolean("enabled") || id in silencedAlarmIds) return false
         val now = System.currentTimeMillis()
-        if (now + 1_000L < expectedAt) return false
+        if (!delivery.acceptsFire(
+                alarm.optString("occurrenceId"), alarm.optLong("nextAt"), alarm.optInt("snoozesUsed"),
+                alarm.optString("state"), AlarmRules.isPreviewId(id), now, registrations[id],
+            )) return false
+        registrations.remove(id)
+        // A re-delivered real ring only needs its service back. Rewriting
+        // the record here could lose queue position or duplicate history.
+        if (alarm.optString("state") == "ringing" && !AlarmRules.isPreviewId(id)) return true
         if (alarm.optLong("firedAt") == 0L) alarm.put("firedAt", now)
         if (!alarm.has("quietGeneration") || alarm.optInt("quietGeneration") != alarm.optInt("snoozesUsed")) {
             alarm.put("quietGeneration", alarm.optInt("snoozesUsed"))
                 .put("quietUsed", 0).put("quietDeadline", 0L).put("quietBoot", -1)
                 .put("ringStartedElapsed", SystemClock.elapsedRealtime()).put("ringBoot", bootCount())
         }
+        val firstDelivery = alarm.optString("state") != "ringing"
         val ringingSince = AlarmRules.ringingSinceAfterFire(alarm.optString("state"), alarm.optLong("ringingSince"), now)
-        alarm.put("state", "ringing").put("ringingSince", ringingSince).put("nextAt", 0L)
-        store.put(alarm)
-        store.event(alarm, "fired", now)
+        val lastOrder = ringingQueue().maxOfOrNull { it.ringOrder() } ?: 0L
+        val order = AlarmRules.ringOrder(alarm.optString("state"), alarm.ringOrder(), lastOrder, now)
+        alarm.put("state", "ringing").put("ringingSince", ringingSince).put("ringOrder", order).put("nextAt", 0L)
+        try {
+            store.fire(alarm, now, firstDelivery)
+        } catch (_: Exception) {
+            // The store retained the verified ring in memory for playback.
+            safetyError = "alarm_history_pending"
+        }
         UpcomingAlarmNotification.refresh(context)
         return true
     }
 
-    fun ringing(): JSONObject? = store.alarms().filter { it.optString("state") == "ringing" && it.optString("id") !in silencedAlarmIds }
-        .minByOrNull { it.optLong("ringingSince") }
+    private fun JSONObject.ringOrder() = optLong("ringOrder", optLong("ringingSince"))
 
-    fun bootCount(): Int = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    private fun ringingQueue() = store.alarms()
+        .filter { it.optString("state") == "ringing" && it.optString("id") !in silencedAlarmIds }
+        .sortedBy { AlarmRules.RingPosition(it.getString("id"), it.ringOrder()) }
+
+    fun ringing(): JSONObject? = ringingQueue().firstOrNull()
+
+    fun bootCount(): Int = runCatching {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    }.getOrDefault(-1)
 
     fun quietRemaining(alarm: JSONObject): Long = AlarmAudioRules.remaining(
         SystemClock.elapsedRealtime(), alarm.optLong("quietDeadline"), alarm.optInt("quietBoot", -1), bootCount())
@@ -267,13 +312,19 @@ class AlarmEngine(private val context: Context) {
         return success(alarm)
     }
 
-    fun getRingingAlarm(): Map<String, Any?>? = ringing()?.let {
-        it.toMap() + mapOf("quietRemainingSeconds" to ((quietRemaining(it) + 999) / 1000))
+    fun getRingingAlarm(): Map<String, Any?>? {
+        val queue = ringingQueue()
+        val current = queue.firstOrNull() ?: return null
+        return current.toMap() + mapOf(
+            "quietRemainingSeconds" to ((quietRemaining(current) + 999) / 1000),
+            "waitingAlarms" to queue.drop(1).count { !AlarmRules.isPreviewId(it.getString("id")) },
+        )
     }
 
     fun getSnoozedAlarms(): List<Map<String, Any?>> = store.alarms()
         .filter { it.optString("state") == "snoozed" && it.optBoolean("enabled") }
-        .sortedBy { it.optLong("nextAt") }.map { it.toMap() }
+        .map { it.toMap() + ("nextAt" to (registeredTrigger(it) ?: it.optLong("nextAt"))) }
+        .sortedBy { it["nextAt"] as Long }
 
     /** A separate native occurrence exercises delivery without changing the user's schedule. */
     fun testAlarm(id: String, delayValue: Any? = null): Map<String, Any?> {
@@ -325,14 +376,18 @@ class AlarmEngine(private val context: Context) {
     }
 
     /** Boot/time changes only schedule AlarmManager work; never start media playback from boot. */
-    fun reschedule(clockChanged: Boolean = false, skipRinging: Boolean = false) {
+    fun reschedule(clockChanged: Boolean = false, skipRinging: Boolean = false, resume: Boolean = false) {
         val now = System.currentTimeMillis()
         var failure: String? = null
         try {
             val alarms = store.alarms().filter { it.optBoolean("enabled") }
             if (alarms.isNotEmpty() && !canSchedule()) {
+                registrations.clear()
                 failure = "exact_alarm_permission"
             } else alarms.forEach { alarm ->
+                // Reconcile on cold start and after permission changes. A
+                // warm foreground transition does not rewrite every record.
+                if (resume && alarm.optString("state") != "ringing" && confirmed(alarm, now)) return@forEach
                 try {
                     val plan = AlarmRules.recoveryPlan(
                         enabled = true,
@@ -351,19 +406,18 @@ class AlarmEngine(private val context: Context) {
                             // Never mint another occurrence or reset snoozes during recovery.
                             val next = if (plan.action == AlarmRules.RecoveryAction.NEXT_OCCURRENCE)
                                 nextOccurrence(alarm, now) else plan.nextAt
-                            alarm.put("nextAt", next)
-                            store.put(alarm)
-                            arm(alarm)
+                            rearm(alarm, next)
                         }
                         AlarmRules.RecoveryAction.RESOLVE -> {
-                            store.event(alarm, checkNotNull(plan.event), now)
-                            resolve(alarm, onScheduleFailure = { failure = "exact_alarm_permission" })
+                            resolve(alarm, checkNotNull(plan.event))?.let { failure = it }
                         }
                     }
                 } catch (_: SecurityException) {
+                    registrations.remove(alarm.getString("id"))
                     // Access can change between canSchedule and setAlarmClock.
                     failure = "exact_alarm_permission"
                 } catch (_: Exception) {
+                    registrations.remove(alarm.getString("id"))
                     // Keep saved state for a later retry and expose restoration failure.
                     failure = "schedule_failed"
                 }
@@ -379,12 +433,45 @@ class AlarmEngine(private val context: Context) {
             failure = "schedule_failed"
         }
         recoveryFailure = failure
-        try { store.recoveryError = failure }
+        try { if (store.recoveryError != failure) store.recoveryError = failure }
         catch (_: Exception) { recoveryFailure = "schedule_failed" }
         UpcomingAlarmNotification.refresh(context)
     }
 
-    private fun resolve(alarm: JSONObject, onScheduleFailure: (() -> Unit)? = null) {
+    private fun recordEvent(alarm: JSONObject, type: String) {
+        try { store.event(alarm, type) }
+        catch (_: Exception) { safetyError = "alarm_history_pending" }
+    }
+
+    private fun rearm(alarm: JSONObject, triggerAt: Long) {
+        AlarmRules.rearm(
+            state = alarm.optString("state"),
+            preview = AlarmRules.isPreviewId(alarm.getString("id")),
+            storedAt = alarm.getLong("nextAt"),
+            triggerAt = triggerAt,
+            persistDeadline = { store.put(alarm.put("nextAt", it)) },
+            register = { arm(alarm, it) },
+        )
+    }
+
+    private fun tryArm(alarm: JSONObject, triggerAt: Long = alarm.getLong("nextAt")): String? {
+        val failure = try {
+            if (!canSchedule()) "exact_alarm_permission"
+            else {
+                rearm(alarm, triggerAt)
+                return null
+            }
+        } catch (_: SecurityException) { "exact_alarm_permission" }
+        catch (_: Exception) { "schedule_failed" }
+        registrations.remove(alarm.getString("id"))
+        recoveryFailure = failure
+        runCatching { store.recoveryError = failure }
+        recordEvent(alarm, "schedule_failed")
+        return failure
+    }
+
+    private fun resolve(alarm: JSONObject, type: String): String? {
+        val previous = JSONObject(alarm.toString())
         val repeats = alarm.optJSONArray("weekdays")?.length() ?: 0
         if (repeats == 0) {
             alarm.put("enabled", false).put("state", "disabled").put("nextAt", 0L)
@@ -394,43 +481,40 @@ class AlarmEngine(private val context: Context) {
                 .put("firedAt", 0L).put("ringingSince", 0L)
                 .put("nextAt", nextOccurrence(alarm))
         }
-        if (AlarmRules.isPreviewId(alarm.getString("id")) && !alarm.optBoolean("enabled")) {
-            store.remove(alarm.getString("id"))
-        } else {
-            store.put(alarm)
-        }
-        silencedAlarmIds.remove(alarm.getString("id"))
-        if (alarm.optBoolean("enabled") && canSchedule()) {
-            try {
-                arm(alarm)
-            } catch (_: SecurityException) {
-                // A concurrent permission revocation must never prevent dismissing today's sound.
-                store.event(alarm, "schedule_failed")
-                onScheduleFailure?.invoke()
-            }
-        } else if (alarm.optBoolean("enabled")) {
-            onScheduleFailure?.invoke()
-        }
+        store.finish(previous, alarm, type)
+        val id = alarm.getString("id")
+        silencedAlarmIds.remove(id)
+        if (alarm.optBoolean("enabled")) return tryArm(alarm)
+        runCatching { cancelPending(id) }
+        return null
     }
 
-    private fun arm(alarm: JSONObject) {
+    private fun arm(alarm: JSONObject, triggerAt: Long = alarm.getLong("nextAt")) {
         val id = alarm.getString("id")
         val show = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java)
             .setData(Uri.parse("fivemore://show/${Uri.encode(id)}"))
             .putExtra("alarmId", id).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        manager.setAlarmClock(AlarmManager.AlarmClockInfo(alarm.getLong("nextAt"), show), pending(alarm))
+        val registration = AlarmRules.Registration(
+            alarm.getString("occurrenceId"), alarm.getLong("nextAt"), triggerAt, alarm.optInt("snoozesUsed"),
+        )
+        registrations.remove(id)
+        manager.setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, show), pending(id, registration))
+        registrations[id] = registration
     }
 
-    private fun pending(alarm: JSONObject): PendingIntent = PendingIntent.getBroadcast(context, 0,
+    private fun pending(id: String, registration: AlarmRules.Registration): PendingIntent = PendingIntent.getBroadcast(context, 0,
         Intent(context, AlarmReceiver::class.java).setAction(ACTION_FIRE)
-            .setData(Uri.parse("fivemore://fire/${Uri.encode(alarm.getString("id"))}"))
-            .putExtra("alarmId", alarm.getString("id"))
-            .putExtra("occurrenceId", alarm.optString("occurrenceId"))
-            .putExtra("expectedAt", alarm.optLong("nextAt")),
+            .setData(Uri.parse("fivemore://fire/${Uri.encode(id)}"))
+            .putExtra("alarmId", id)
+            .putExtra("occurrenceId", registration.occurrence)
+            .putExtra("generation", checkNotNull(registration.generation))
+            .putExtra("storedAt", registration.nextAt)
+            .putExtra("expectedAt", registration.triggerAt),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
     private fun cancelPending(id: String) {
+        registrations.remove(id)
         val intent = Intent(context, AlarmReceiver::class.java).setAction(ACTION_FIRE)
             .setData(Uri.parse("fivemore://fire/${Uri.encode(id)}"))
         val pending = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
@@ -451,8 +535,36 @@ class AlarmEngine(private val context: Context) {
         if (ringing() == null) {
             stopPlayback()
         } else {
-            val intent = Intent(context, AlarmRingingService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+            startPlayback()
+        }
+    }
+
+    /** Called only by an exact-alarm receiver or an explicit foreground action. */
+    fun startPlayback() {
+        try {
+            context.startForegroundService(Intent(context, AlarmRingingService::class.java))
+        } catch (_: Exception) {
+            retryPlayback()
+        }
+    }
+
+    fun retryPlayback() {
+        safetyError = "alarm_audio_error"
+        runCatching {
+            val current = ringing() ?: return
+            val now = System.currentTimeMillis()
+            val id = current.getString("id")
+            val elapsed = now - current.optLong("ringingSince")
+            if (AlarmRules.isPreviewId(id) && elapsed >= AlarmRules.PREVIEW_RING_LIMIT_MS) {
+                dismiss(id, timedOut = true, occurrenceId = current.getString("occurrenceId"),
+                    generation = current.optInt("snoozesUsed"))
+                return
+            }
+            val backoff = if (elapsed < 30_000L) 5_000L else 60_000L
+            val deadline = now + minOf(backoff, AlarmRules.automaticStopDelay(id, current.optLong("ringingSince"), now) ?: backoff)
+            // Retry the same occurrence. Its snooze budget, ramp and preview
+            // deadline are never renewed by a service launch failure.
+            tryArm(current, deadline)
         }
     }
 
@@ -462,8 +574,15 @@ class AlarmEngine(private val context: Context) {
         const val ACTION_FIRE = "dev.ilyamedve.fivemore.FIRE"
         const val ACTION_DISMISS = "dev.ilyamedve.fivemore.DISMISS"
         const val ACTION_SNOOZE = "dev.ilyamedve.fivemore.SNOOZE"
+        // Android exposes no per-application list of clock registrations.
+        // Confirm only a successful setAlarmClock for this exact occurrence.
+        private val registrations = mutableMapOf<String, AlarmRules.Registration>()
         private val silencedAlarmIds = mutableSetOf<String>()
         private var safetyError: String? = null
+        fun reportAudioFailure() { safetyError = "alarm_audio_error" }
+        fun reportPlayerStarted() {
+            if (safetyError == "alarm_audio_error") safetyError = null
+        }
         private var recoveryFailure: String? = null
 
         fun fail(error: String, message: String? = null): Map<String, Any?> = mapOf("ok" to false, "error" to error, "message" to message)

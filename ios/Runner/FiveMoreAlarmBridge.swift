@@ -218,6 +218,12 @@ private enum FiveMoreAlarmStore {
       // This is an observation time, not a claimed daemon delivery timestamp.
       record["firedAt"] = now()
     }
+    // Keep the first observed alert in front, including across relaunch.
+    // A re-fired snooze gets a new place without losing its occurrence ID.
+    let tail = all.values.filter { $0["state"] as? String == "ringing" }
+      .map { (($0["ringOrder"] ?? $0["firedAt"]) as? NSNumber)?.int64Value ?? 0 }
+      .max() ?? 0
+    record["ringOrder"] = max(now(), tail + 1)
     record["state"] = "ringing"
     all[systemID] = record
     instances = all
@@ -454,19 +460,40 @@ private final class FiveMoreAlarmEngine {
     }
   }
 
+  private typealias Alert = (systemID: UUID, record: [String: Any], config: [String: Any])
+
+  // AlarmKit owns the system alerts and Stop controls. Order only the tasks
+  // shown inside the app, using the same snapshot for display and actions.
+  private func orderedAlerts(_ alarms: [Alarm]) -> [Alert] {
+    let instances = FiveMoreAlarmStore.instances
+    let configs = FiveMoreAlarmStore.configurations
+    var alerts: [Alert] = []
+    for alarm in alarms where alarm.state == .alerting {
+      guard let record = instances[alarm.id.uuidString],
+        record["state"] as? String == "ringing",
+        let id = record["id"] as? String,
+        let config = configs[id] else { continue }
+      alerts.append((alarm.id, record, config))
+    }
+    func position(_ alert: Alert) -> (Int, Int64, String) {
+      let preview = (alert.record["id"] as? String)?.hasPrefix("preview:") == true
+      let order = (alert.record["ringOrder"] ?? alert.record["firedAt"]) as? NSNumber
+      return (preview ? 1 : 0, order?.int64Value ?? 0, alert.systemID.uuidString)
+    }
+    return alerts.sorted { position($0) < position($1) }
+  }
+
   private func ringingAlarm() throws -> [String: Any]? {
     let alarms = try manager.alarms
     observe(alarms)
-    for alarm in alarms where alarm.state == .alerting {
-      guard let record = FiveMoreAlarmStore.instances[alarm.id.uuidString],
-        record["state"] as? String == "ringing",
-        let id = record["id"] as? String,
-        let config = FiveMoreAlarmStore.configurations[id] else { continue }
-      var response = record
-      response["alarm"] = config
-      return response
-    }
-    return nil
+    let alerts = orderedAlerts(alarms)
+    guard let first = alerts.first else { return nil }
+    var response = first.record
+    response["alarm"] = first.config
+    response["waitingAlarms"] = alerts.dropFirst().filter {
+      ($0.record["id"] as? String)?.hasPrefix("preview:") != true
+    }.count
+    return response
   }
 
   private func snoozedAlarms() throws -> [[String: Any]] {
@@ -653,21 +680,18 @@ private final class FiveMoreAlarmEngine {
     return ["ok": true, "alarm": config]
   }
 
-  private func active(_ id: String, includeSnoozed: Bool = false) throws -> (UUID, [String: Any], [String: Any]) {
+  private func active(_ id: String, occurrence: String?, includeSnoozed: Bool = false) throws -> Alert {
     let alarms = try manager.alarms
     observe(alarms)
-    for alarm in alarms where alarm.state == .alerting {
-      if let record = FiveMoreAlarmStore.instances[alarm.id.uuidString],
-        record["state"] as? String == "ringing",
-        record["id"] as? String == id,
-        let config = FiveMoreAlarmStore.configurations[id] {
-        return (alarm.id, record, config)
-      }
+    if let current = orderedAlerts(alarms).first, current.record["id"] as? String == id,
+      occurrence == nil || current.record["occurrenceId"] as? String == occurrence {
+      return current
     }
     if includeSnoozed {
       for alarm in alarms {
         if let record = FiveMoreAlarmStore.instances[alarm.id.uuidString],
           record["kind"] as? String == "snooze", record["state"] as? String == "scheduled",
+          occurrence == nil || record["occurrenceId"] as? String == occurrence,
           record["id"] as? String == id, let config = FiveMoreAlarmStore.configurations[id] {
           return (alarm.id, record, config)
         }
@@ -678,8 +702,10 @@ private final class FiveMoreAlarmEngine {
 
   private func snooze(_ args: [String: Any]) async throws -> [String: Any] {
     guard let id = args["id"] as? String else { throw failure(NSLocalizedString("No alarm specified.", comment: "")) }
-    let (currentID, record, config) = try active(id)
+    guard let occurrence = args["occurrenceId"] as? String else { return ["ok": false, "error": "not_ringing"] }
+    let (currentID, record, config) = try active(id, occurrence: occurrence)
     let used = record["snoozesUsed"] as? Int ?? 0
+    guard used == args["generation"] as? Int else { return ["ok": false, "error": "not_ringing"] }
     let baseMinutes = config["snoozeMinutes"] as? Int ?? 5
     let budget = config["snoozeBudgetMinutes"] as? Int ?? (config["maxSnoozes"] as? Int ?? 3) * baseMinutes
     let spent = record["snoozedMinutes"] as? Int ?? used * baseMinutes
@@ -723,7 +749,7 @@ private final class FiveMoreAlarmEngine {
 
   private func dismiss(_ args: [String: Any]) throws -> [String: Any] {
     guard let id = args["id"] as? String else { throw failure(NSLocalizedString("No alarm specified.", comment: "")) }
-    let (uuid, record, config) = try active(id, includeSnoozed: true)
+    let (uuid, record, config) = try active(id, occurrence: args["occurrenceId"] as? String, includeSnoozed: true)
     if let occurrence = args["occurrenceId"] as? String {
       guard record["occurrenceId"] as? String == occurrence,
         record["snoozesUsed"] as? Int == args["generation"] as? Int else { throw failure(NSLocalizedString("This alarm has changed. Open it again.", comment: "")) }

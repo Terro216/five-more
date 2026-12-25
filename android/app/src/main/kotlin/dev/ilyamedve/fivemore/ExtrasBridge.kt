@@ -22,6 +22,8 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.lang.ref.WeakReference
+import java.util.concurrent.Executors
 import java.util.Calendar
 import java.util.UUID
 
@@ -47,7 +49,20 @@ class ExtrasBridge(private val activity: MainActivity, private val channel: Meth
 
     fun bedtimeOpened() { channel.invokeMethod("bedtimeOpened", null) }
 
+    private val files = Executors.newSingleThreadExecutor()
+    private fun fileWork(result: MethodChannel.Result, block: () -> Any?) {
+        files.execute {
+            try {
+                val value = block()
+                activity.runOnUiThread { result.success(value) }
+            } catch (_: Exception) {
+                activity.runOnUiThread { result.error("extras_error", activity.appText(R.string.couldnt_complete_this_action), null) }
+            }
+        }
+    }
+
     init {
+        current = WeakReference(this)
         channel.setMethodCallHandler { call, result ->
             try {
                 val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
@@ -56,8 +71,8 @@ class ExtrasBridge(private val activity: MainActivity, private val channel: Meth
                         val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
                         result.success("${info.versionName} (${if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()})")
                     }
-                    "listNotes" -> {
-                        val notes = noteDir.listFiles()?.mapNotNull { file ->
+                    "listNotes" -> fileWork(result) {
+                        noteDir.listFiles()?.mapNotNull { file ->
                             if (!Regex("[a-fA-F0-9-]+\\.m4a").matches(file.name)) return@mapNotNull null
                             val metadata = android.media.MediaMetadataRetriever()
                             try {
@@ -65,8 +80,7 @@ class ExtrasBridge(private val activity: MainActivity, private val channel: Meth
                                 val ms = metadata.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0
                                 if (ms < 300) null else mapOf("file" to file.name, "at" to file.lastModified(), "seconds" to (ms / 1000))
                             } catch (_: Exception) { null } finally { metadata.release() }
-                        } ?: emptyList()
-                        result.success(notes)
+                        } ?: emptyList<Map<String, Any>>()
                     }
                     "bedtimeState" -> result.success(BedtimeReminder.state(activity))
                     "takeBedtimeOpen" -> {
@@ -91,12 +105,12 @@ class ExtrasBridge(private val activity: MainActivity, private val channel: Meth
                         recordingLimitMs += 300_000L; scheduleRecordingLimit(); result.success(null)
                     }
                     "timeZone" -> result.success(java.util.TimeZone.getDefault().id)
-                    "readNote" -> {
+                    "readNote" -> fileWork(result) {
                         val file = localNote(args["file"])
                         check(file.length() <= 20_000_000L) { activity.appText(R.string.this_recording_is_too_large_to_upload) }
-                        result.success(file.readBytes())
+                        file.readBytes()
                     }
-                    "writeNote" -> {
+                    "writeNote" -> fileWork(result) {
                         val data = args["bytes"] as? ByteArray ?: error(activity.appText(R.string.no_recording))
                         require(data.size <= 20_000_000) { activity.appText(R.string.this_recording_is_too_large) }
                         val file = localNote(args["file"])
@@ -105,10 +119,17 @@ class ExtrasBridge(private val activity: MainActivity, private val channel: Meth
                             try { temporary.writeBytes(data); check(temporary.renameTo(file)) { activity.appText(R.string.couldnt_save_the_recording) } }
                             finally { temporary.delete() }
                         }
-                        result.success(null)
+                        null
                     }
                     "playNote" -> { play(Uri.fromFile(localNote(args["file"]))); result.success(null) }
-                    "deleteNote" -> { stopPlayer(); val file = localNote(args["file"]); check(!file.exists() || file.delete()) { activity.appText(R.string.couldnt_delete_the_recording) }; result.success(null) }
+                    "deleteNote" -> {
+                        stopPlayer()
+                        fileWork(result) {
+                            val file = localNote(args["file"])
+                            check(!file.exists() || file.delete()) { activity.appText(R.string.couldnt_delete_the_recording) }
+                            null
+                        }
+                    }
                     "stopAudio" -> { stopPlayer(); result.success(null) }
                     "previewSound" -> {
                         val sound = args["sound"] as? String ?: "system"
@@ -122,7 +143,7 @@ class ExtrasBridge(private val activity: MainActivity, private val channel: Meth
                             activity.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { type = "audio/*"; addCategory(Intent.CATEGORY_OPENABLE) }, 602)
                         } catch (e: Exception) { pendingFile = null; throw e }
                     }
-                    "readBackground" -> result.success(AlarmBackgrounds.read(activity, args["file"] as? String ?: ""))
+                    "readBackground" -> fileWork(result) { AlarmBackgrounds.read(activity, args["file"] as? String ?: "") }
                     "pickBackground" -> {
                         check(pendingFile == null) { activity.appText(R.string.the_file_picker_is_already_open) }
                         pendingFile = result
@@ -227,6 +248,8 @@ class ExtrasBridge(private val activity: MainActivity, private val channel: Meth
         return true
     }
     fun dispose() {
+        if (current?.get() === this) current = null
+        files.shutdown()
         recordingHandler.removeCallbacksAndMessages(null)
         recorder?.let { try { it.stop() } catch (_: Exception) {} ; it.release() }; recorder = null
         stopPlayer()
@@ -234,6 +257,18 @@ class ExtrasBridge(private val activity: MainActivity, private val channel: Meth
         pendingFile?.error("closed", activity.appText(R.string.file_picker_closed), null); pendingFile = null
     }
     companion object {
+        private var current: WeakReference<ExtrasBridge>? = null
+
+        // The ringing overlay keeps the previous route mounted. Interrupt
+        // only its optional audio. Flutter can still collect the saved note.
+        fun interruptForAlarm() {
+            val bridge = current?.get() ?: return
+            runCatching { bridge.stopPlayer() }
+            if (bridge.recorder != null) {
+                runCatching { bridge.completedRecording = bridge.stopRecording() }
+            }
+        }
+
         fun soundUri(context: Context, sound: String): Uri {
             if (sound.startsWith("file:")) {
                 val name = sound.removePrefix("file:")

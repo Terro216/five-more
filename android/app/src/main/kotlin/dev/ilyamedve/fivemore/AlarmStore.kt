@@ -4,13 +4,43 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import dev.ilyamedve.fivemore.AlarmSafety.Snapshot
 
 /** Durable state is written synchronously before an alarm or notification action is acknowledged. */
 class AlarmStore(context: Context) {
     private val storage = context.createDeviceProtectedStorageContext()
     private val prefs = storage.getSharedPreferences("five_more_alarms", Context.MODE_PRIVATE)
 
-    fun alarms(): List<JSONObject> = jsonArray(prefs.getString("alarms", null))
+    // All mutations run on this process's main thread. A failed preference
+    // commit can change in-memory values. Keep the last accepted snapshot
+    // until the next successful disk write, including a verified live ring.
+    companion object {
+        private val recovery = AlarmSafety.WriteRecovery()
+        var revision = 0L
+            private set
+        val hasPendingWrite: Boolean get() = recovery.pending != null
+    }
+
+    private fun snapshot() = recovery.pending ?: Snapshot(prefs.getString("alarms", null), prefs.getString("events", null))
+
+    private fun write(alarms: List<JSONObject>? = null, events: JSONArray? = null, liveRing: Boolean = false) {
+        val previous = snapshot()
+        val next = Snapshot(alarms?.let { JSONArray(it).toString() } ?: previous.alarms,
+            events?.toString() ?: previous.events)
+        revision++
+        recovery.persist(previous, next, liveRing) { retry ->
+            val editor = prefs.edit().putString("alarms", next.alarms).putString("events", next.events)
+            // Force a physical retry when Android cached the bytes on failure.
+            if (retry) editor.putString("retry", UUID.randomUUID().toString())
+            editor.commit()
+        }
+    }
+
+    fun retryPending() {
+        if (hasPendingWrite) write()
+    }
+
+    fun alarms(): List<JSONObject> = jsonArray(snapshot().alarms)
         .let { array ->
             (0 until array.length()).map { index ->
                 array.getJSONObject(index).also { alarm ->
@@ -27,16 +57,17 @@ class AlarmStore(context: Context) {
     var recoveryError: String?
         get() = prefs.getString("recoveryError", null)
         set(value) {
+            retryPending()
             check(prefs.edit().putString("recoveryError", value).commit()) { "Cannot persist alarm recovery result" }
         }
 
     fun put(alarm: JSONObject) {
         val all = alarms().filterNot { it.optString("id") == alarm.getString("id") } + alarm
-        check(prefs.edit().putString("alarms", JSONArray(all).toString()).commit()) { "Cannot persist alarm" }
+        write(alarms = all)
     }
 
     fun remove(id: String) {
-        check(prefs.edit().putString("alarms", JSONArray(alarms().filterNot { it.optString("id") == id }).toString()).commit())
+        write(alarms = alarms().filterNot { it.optString("id") == id })
     }
 
     private fun eventRecord(alarm: JSONObject, type: String, at: Long): JSONObject = JSONObject()
@@ -45,6 +76,7 @@ class AlarmStore(context: Context) {
             .put("occurrenceId", alarm.optString("occurrenceId"))
             .put("configurationId", alarm.optString("configurationId"))
             .put("type", type)
+            .put("exitKind", AlarmRules.exitKind(type, alarm.optString("dismissalMode")))
             .put("at", at)
             .put("snoozesUsed", alarm.optInt("snoozesUsed"))
             .put("snoozedMinutes", alarm.optInt("snoozedMinutes"))
@@ -53,28 +85,46 @@ class AlarmStore(context: Context) {
             .put("enabled", alarm.optBoolean("enabled"))
 
     fun event(alarm: JSONObject, type: String, at: Long = System.currentTimeMillis()) {
-        val all = jsonArray(prefs.getString("events", null))
+        val all = jsonArray(snapshot().events)
         all.put(eventRecord(alarm, type, at))
-        check(prefs.edit().putString("events", all.toString()).commit())
+        write(events = all)
     }
 
-    /** A stopped one-shot and its pending history are a single durable commit. */
-    fun finishOneShot(alarm: JSONObject, type: String) {
-        val events = jsonArray(prefs.getString("events", null))
-        events.put(eventRecord(alarm, type, System.currentTimeMillis()))
-        alarm.put("enabled", false).put("state", "disabled").put("nextAt", 0L)
-        val all = alarms().filterNot { it.optString("id") == alarm.optString("id") } + alarm
-        check(prefs.edit().putString("events", events.toString()).putString("alarms", JSONArray(all).toString()).commit())
+    /** A terminal event always identifies the occurrence that just ended. */
+    fun finish(previous: JSONObject, next: JSONObject, type: String) {
+        val events = jsonArray(snapshot().events)
+        events.put(eventRecord(previous, type, System.currentTimeMillis()))
+        val id = previous.getString("id")
+        val others = alarms().filterNot { it.optString("id") == id }
+        write(if (AlarmRules.isPreviewId(id)) others else others + next, events)
+    }
+
+    fun snooze(alarm: JSONObject) {
+        val all = alarms().filterNot { it.optString("id") == alarm.getString("id") } + alarm
+        write(all, jsonArray(snapshot().events).put(eventRecord(alarm, "snoozed", System.currentTimeMillis())))
+    }
+
+    fun fire(alarm: JSONObject, at: Long, firstDelivery: Boolean) {
+        val all = alarms().filterNot { it.optString("id") == alarm.getString("id") } + alarm
+        if (!firstDelivery) {
+            write(all, liveRing = true)
+            return
+        }
+        val events = runCatching { jsonArray(snapshot().events).put(eventRecord(alarm, "fired", at)) }.getOrNull()
+        // A malformed journal must not prevent this verified alarm from
+        // reaching playback. Keep its original bytes for recovery.
+        write(all, events, liveRing = true)
+        check(events != null) { "Cannot append alarm event" }
     }
 
     fun drainEvents(): List<Map<String, Any?>> {
-        val all = jsonArray(prefs.getString("events", null))
+        val all = jsonArray(snapshot().events)
         return (0 until all.length()).map { all.getJSONObject(it).toMap() }
     }
 
     /** Acknowledge only after Flutter has durably persisted its copy of these events. */
     fun ackEvents(ids: Set<String>) {
-        val all = jsonArray(prefs.getString("events", null))
+        val all = jsonArray(snapshot().events)
         val remaining = JSONArray()
         var configs = alarms()
         for (i in 0 until all.length()) {
@@ -92,7 +142,7 @@ class AlarmStore(context: Context) {
                 }
             }
         }
-        check(prefs.edit().putString("events", remaining.toString()).putString("alarms", JSONArray(configs).toString()).commit())
+        write(configs, remaining)
     }
 
     private fun jsonArray(raw: String?): JSONArray = if (raw == null) JSONArray() else JSONArray(raw)

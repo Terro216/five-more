@@ -76,6 +76,9 @@ class AlarmRecoveryTest {
     }
 
     @Test fun clockChangeRecomputesOnlyAnOrdinaryScheduledWallTime() {
+        val justDue = plan(clockChanged = true, nextAt = now - 60_000L)
+        assertEquals(AlarmRules.RecoveryAction.REARM, justDue.action)
+        assertEquals(now + 2_000L, justDue.nextAt)
         assertEquals(AlarmRules.RecoveryAction.NEXT_OCCURRENCE, plan(clockChanged = true).action)
         val preview = plan(clockChanged = true, preview = true)
         assertEquals(AlarmRules.RecoveryAction.REARM, preview.action)

@@ -500,13 +500,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Listen to your morning message before bed."
+            "value": "Listen to your morning message and head to bed."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Послушай своё утреннее послание — завтра будет легче вставать."
+            "value": "Послушай утреннее послание и ложись спать."
           }
         }
       }

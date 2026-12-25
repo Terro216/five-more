@@ -3,7 +3,6 @@ package dev.ilyamedve.fivemore
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -12,28 +11,35 @@ class AlarmReceiver : BroadcastReceiver() {
             return
         }
         val engine = AlarmEngine(context)
-        if (intent.action != AlarmEngine.ACTION_FIRE && intent.action != AlarmEngine.ACTION_SNOOZE) BedtimeReminder.restore(context)
+        if (intent.action !in setOf(AlarmEngine.ACTION_FIRE, AlarmEngine.ACTION_SNOOZE, AlarmEngine.ACTION_DISMISS)) {
+            runCatching { BedtimeReminder.restore(context) }
+        }
         when (intent.action) {
             AlarmEngine.ACTION_FIRE -> {
                 val id = intent.getStringExtra("alarmId") ?: return
                 val occurrence = intent.getStringExtra("occurrenceId") ?: return
-                if (engine.fire(id, occurrence, intent.getLongExtra("expectedAt", -1L))) {
-                    val service = Intent(context, AlarmRingingService::class.java)
-                    if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(service) else context.startService(service)
+                val expectedAt = intent.getLongExtra("expectedAt", -1L)
+                val delivery = AlarmRules.Registration(
+                    occurrence = occurrence,
+                    nextAt = intent.getLongExtra("storedAt", expectedAt),
+                    triggerAt = expectedAt,
+                    generation = if (intent.hasExtra("generation")) intent.getIntExtra("generation", -1) else null,
+                )
+                if (engine.fire(id, delivery)) {
+                    engine.startPlayback()
                 }
             }
             AlarmEngine.ACTION_DISMISS -> {
                 val id = intent.getStringExtra("alarmId") ?: return
                 val occurrence = intent.getStringExtra("occurrenceId") ?: return
-                val alarm = AlarmStore(context).get(id) ?: return
-                if (alarm.optString("occurrenceId") != occurrence || alarm.optString("dismissalMode", "challenge") != "normal") return
-                engine.dismiss(id)
+                val alarm = engine.ringing() ?: return
+                if (alarm.optString("id") != id || alarm.optString("dismissalMode", "challenge") != "normal") return
+                runCatching { engine.dismiss(id, occurrenceId = occurrence, generation = intent.getIntExtra("generation", -1)) }
             }
             AlarmEngine.ACTION_SNOOZE -> {
                 val id = intent.getStringExtra("alarmId") ?: return
                 val occurrence = intent.getStringExtra("occurrenceId") ?: return
-                if (AlarmStore(context).get(id)?.optString("occurrenceId") != occurrence) return
-                engine.snooze(id)
+                runCatching { engine.snooze(id, occurrence, intent.getIntExtra("generation", -1)) }
             }
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_LOCKED_BOOT_COMPLETED,

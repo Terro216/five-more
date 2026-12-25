@@ -54,7 +54,7 @@
     <string name="check_bedtime_reminder_permissions_in_your_phone_settings">Проверь разрешения вечернего напоминания в настройках телефона.</string>
     <string name="couldnt_restore_the_bedtime_reminder_turn_it_on">Не удалось восстановить вечернее напоминание. Включи его ещё раз.</string>
     <string name="time_to_wind_down">Пора готовиться ко сну</string>
-    <string name="listen_to_your_morning_message_before_bed">Послушай своё утреннее послание — завтра будет легче вставать.</string>
+    <string name="listen_to_your_morning_message_before_bed">Послушай утреннее послание и ложись спать.</string>
     <string name="upcoming_alarm">До следующего будильника</string>
     <string name="upcoming_alarm_description">Обратный отсчёт. Смахни, чтобы скрыть до следующего подъёма или изменения времени.</string>
     <string name="time_until_alarm_swipe_to_hide">До звонка · смахни, чтобы скрыть</string>
