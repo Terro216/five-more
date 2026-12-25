@@ -27,7 +27,8 @@ class BackupTest(unittest.TestCase):
         self.app = create_app(self.config)
         self.client = TestClient(self.app)
         options = self.client.post("/v1/auth/register/options").json()
-        identity = self.client.post("/v1/auth/register/verify", json={"challengeId": options["challengeId"], "credential": Authenticator().registration(options["options"])}).json()
+        self.auth = Authenticator()
+        identity = self.client.post("/v1/auth/register/verify", json={"challengeId": options["challengeId"], "credential": self.auth.registration(options["options"])}).json()
         self.headers = {"Authorization": "Bearer " + identity["token"]}
         self.client.close()
         self.config = replace(self.config, audio_account_id=identity["accountId"])
@@ -50,23 +51,39 @@ class BackupTest(unittest.TestCase):
         self.payload.update(revision=1, deleted=True)
         self.assertEqual(self.client.post("/v1/sync", headers=self.headers, json={"records": [self.payload]}).status_code, 200)
 
-    def test_isolated_restore_preserves_login_history_and_audio_with_separate_key(self):
+    def test_isolated_restore_requires_fresh_login_and_preserves_history_and_audio(self):
         data = {"occurrenceId": "night", "at": 1793200000000, "comment": "Synthetic diary entry"}
         diary = {"kind": "journal", "id": "night", "revision": 0, "deleted": False, "data": data}
         self.assertEqual(self.client.post("/v1/sync", headers=self.headers, json={"records": [diary]}).status_code, 200)
         expected = self.client.get("/v1/bootstrap", headers=self.headers).json()
         summary = self.client.get("/v1/summary", headers=self.headers).json()
+        stale = self.client.post("/v1/auth/login/options").json()
         snapshot = self.snapshot()
         self.assertEqual(verify(self.archive, snapshot["id"], self.key), snapshot)
         self.delete_note()
         destination = self.root / "restored"
         restore(self.archive, snapshot["id"], destination, self.key)
         with TestClient(create_app(replace(self.config, directory=destination))) as client:
-            self.assertEqual(client.get("/v1/bootstrap", headers=self.headers).json(), expected)
-            diary_page = client.get("/v1/changes?journal_only=true", headers=self.headers).json()
+            self.assertEqual(client.get("/v1/account", headers=self.headers).status_code, 401)
+            self.assertEqual(client.post("/v1/auth/login/verify", json={
+                "challengeId": stale["challengeId"], "credential": self.auth.authentication(stale["options"])
+            }).status_code, 400)
+            options = client.post("/v1/auth/login/options").json()
+            identity = client.post("/v1/auth/login/verify", json={
+                "challengeId": options["challengeId"], "credential": self.auth.authentication(options["options"])
+            }).json()
+            headers = {"Authorization": "Bearer " + identity["token"]}
+            generation = client.get("/v1/account", headers=headers).json()["restoreGeneration"]
+            self.assertTrue(generation)
+            self.assertEqual(client.get("/v1/bootstrap", headers=headers).json(), expected)
+            diary_page = client.get("/v1/changes?journal_only=true", headers=headers).json()
             self.assertEqual(diary_page["records"][0]["data"], data)
-            self.assertEqual(client.get("/v1/summary", headers=self.headers).json(), summary)
-            self.assertEqual(client.get("/v1/audio/" + self.note, headers=self.headers).content, self.audio)
+            self.assertEqual(client.get("/v1/summary", headers=headers).json(), summary)
+            self.assertEqual(client.get("/v1/audio/" + self.note, headers=headers).content, self.audio)
+            batch = {"records": [diary]}
+            self.assertEqual(client.post("/v1/sync", headers=headers, json=batch).status_code, 409)
+            batch["restoreGeneration"] = generation
+            self.assertEqual(client.post("/v1/sync", headers=headers, json=batch).json()["accepted"][0]["revision"], 1)
         for path in self.archive.rglob("*"):
             if path.is_file():
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -108,6 +125,19 @@ class BackupTest(unittest.TestCase):
         with patch.object(backup, "read_file", side_effect=read_while_writer_attempts):
             saved = self.snapshot()
         self.assertEqual(blocked, [True])
+        verify(self.archive, saved["id"], self.key)
+
+    def test_expensive_verification_releases_live_writers_but_retains_inventory(self):
+        original = backup.validate_database
+        def verify_after_concurrent_deletion(path, key):
+            with sqlite3.connect(self.source / "sync.sqlite3", timeout=0) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                writer.rollback()
+            self.delete_note()
+            return original(path, key)
+        with patch.object(backup, "validate_database", side_effect=verify_after_concurrent_deletion):
+            saved = self.snapshot()
+        self.assertEqual(len(saved["audio"]), 1)
         verify(self.archive, saved["id"], self.key)
 
     def test_corrupt_audio_and_wrong_key_cannot_restore_or_replace_existing_data(self):

@@ -152,25 +152,31 @@ def create_snapshot(source, root, key, keep=14):
                     with closing(readonly(source / "sync.sqlite3")) as reader, closing(sqlite3.connect(copy)) as output:
                         reader.backup(output)
                         output.execute("PRAGMA journal_mode=DELETE")
-                    rows = validate_database(copy, key)
+                        rows = output.execute("SELECT file FROM audio ORDER BY file").fetchall()
                     inventory = {}
-                    for name, size, digest in rows:
+                    for (name,) in rows:
                         if not re.fullmatch(r"[a-f0-9]{64}", name):
                             raise ValueError("Invalid live audio filename")
                         encrypted = read_file(source / "audio" / name)
-                        validate_audio(encrypted, size, digest, key)
                         object_sha = sha(encrypted)
-                        target = objects / object_sha
-                        if target.exists():
-                            if sha(read_file(target)) != object_sha:
-                                raise ValueError("Existing backup object is corrupt")
-                        else:
-                            pending = staging / object_sha
-                            write_file(pending, encrypted)
-                            pending.rename(target)
+                        if not (objects / object_sha).exists() and not (staging / object_sha).exists():
+                            write_file(staging / object_sha, encrypted)
                         inventory[name] = object_sha
                 finally:
                     lock.rollback()
+            # From here on only staged and archive-owned immutable files are
+            # needed. Keep the archive lock but let live writers proceed.
+            for name, size, digest in validate_database(copy, key):
+                object_sha = inventory[name]
+                pending = staging / object_sha
+                encrypted = read_file(pending if pending.exists() else objects / object_sha)
+                if sha(encrypted) != object_sha:
+                    raise ValueError("Backup object is corrupt")
+                validate_audio(encrypted, size, digest, key)
+            for object_sha in set(inventory.values()):
+                pending = staging / object_sha
+                if pending.exists():
+                    pending.rename(objects / object_sha)
             # Flush objects and standalone database before publishing the commit marker.
             sync_directory(objects)
             with copy.open("rb") as stream:
@@ -209,6 +215,13 @@ def restore(root, identifier, destination, key):
         with tempfile.TemporaryDirectory(prefix=".restore-", dir=destination.parent) as temporary:
             staging = Path(temporary)
             write_file(staging / "sync.sqlite3", read_file(root / "database" / (identifier + ".sqlite3")))
+            # A token or recovery attempt may have been revoked since this snapshot.
+            # Clients must sign in and reconcile both cursors with the new timeline.
+            with closing(sqlite3.connect(staging / "sync.sqlite3")) as db, db:
+                db.execute("DELETE FROM sessions")
+                db.execute("DELETE FROM challenges")
+                db.execute("INSERT OR REPLACE INTO service_metadata(key,value) VALUES('restore_generation',?)",
+                           (uuid.uuid4().hex,))
             audio = private_directory(staging / "audio")
             for name, object_sha in manifest["audio"].items():
                 write_file(audio / name, read_file(root / "audio" / "objects" / object_sha))

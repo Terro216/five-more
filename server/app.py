@@ -10,19 +10,25 @@ import secrets
 import sqlite3
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
+from threading import Lock
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from webauthn import (generate_registration_options, generate_authentication_options,
                       verify_registration_response, verify_authentication_response, options_to_json)
 from webauthn.helpers.structs import AuthenticatorSelectionCriteria, ResidentKeyRequirement, UserVerificationRequirement
+
+from .rate_limit import RateLimits
 
 
 @dataclass(frozen=True)
@@ -68,6 +74,8 @@ class Store:
     def __init__(self, config: Config):
         self.config = config
         self.cipher = Fernet(config.data_key)
+        self._summaries = OrderedDict()
+        self._summary_lock = Lock()
         config.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.audio = config.directory / "audio"
         self.audio.mkdir(mode=0o700, exist_ok=True)
@@ -82,6 +90,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS challenges(id TEXT PRIMARY KEY, challenge BLOB NOT NULL, mode TEXT NOT NULL, account TEXT NOT NULL, expires INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS limits(key TEXT PRIMARY KEY, window INTEGER NOT NULL, count INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS records(seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, kind TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL, at INTEGER NOT NULL, revision INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL, UNIQUE(account,kind,id));
+                CREATE INDEX IF NOT EXISTS records_account_seq ON records(account,seq DESC);
                 CREATE INDEX IF NOT EXISTS records_account_time ON records(account,kind,at DESC,id DESC);
                 CREATE TABLE IF NOT EXISTS audio(account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, id TEXT NOT NULL, file TEXT NOT NULL UNIQUE, bytes INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(account,id));
             """)
@@ -106,12 +115,29 @@ class Store:
     def pack(self, data):
         return self.cipher.encrypt(json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode())
 
+    def cached_summary(self, key):
+        with self._summary_lock:
+            hit = self._summaries.pop(key, None)
+            if hit is None or hit[0] <= time.monotonic():
+                return None
+            self._summaries[key] = hit
+        return json.loads(self.cipher.decrypt(hit[1]))
+
+    def save_summary(self, key, result):
+        # Keep the cache small even for unusually long diaries.
+        payload = self.pack(result)
+        if len(payload) <= 512_000:
+            with self._summary_lock:
+                self._summaries[key] = (time.monotonic() + 300, payload)
+                while len(self._summaries) > 16:
+                    self._summaries.popitem(last=False)
+
     def unpack(self, row):
         return {"kind": row["kind"], "id": row["id"], "at": row["at"], "revision": row["revision"],
                 "deleted": bool(row["deleted"]), "data": json.loads(self.cipher.decrypt(row["data"]))}
 
-    def session(self, db, account, name="Телефон"):
-        token = secrets.token_urlsafe(32)
+    def session(self, db, account, name="Телефон", *, token=None):
+        token = token or secrets.token_urlsafe(32)
         now = int(time.time())
         session_id = str(uuid.uuid4())
         db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
@@ -228,28 +254,69 @@ def valid_record(raw):
     return at
 
 
+def snooze_minutes(group, start):
+    """Check generations against ring and terminal counters before summing deltas."""
+    steps = sorted(group["steps"])
+    total = previous = 0
+    finish = group.get("finish")
+    for i, (count, spent, at) in enumerate(steps):
+        if (count != i + 1 or spent <= previous or
+                (i and steps[i - 1][2] > at) or (finish and at > finish[0])):
+            return None
+        if at >= start:
+            total += spent - previous
+        previous = spent
+    for count, spent, at, terminal in group["checks"]:
+        if (count > len(steps) or
+                spent != (steps[count - 1][1] if count else 0) or
+                (count and steps[count - 1][2] > at) or
+                (count < len(steps) and (terminal or steps[count][2] < at))):
+            return None
+    return total
+
+
 def create_app(config: Config | None = None):
     config = config or Config.environment()
     store = Store(config)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.store = store
+    limits = RateLimits()
+
+    async def admit(request, path, audio):
+        if request.method == "GET" and path in (
+            "/healthz", "/.well-known/assetlinks.json", "/.well-known/apple-app-site-association"
+        ):
+            return
+        host = request.client.host if request.client else None
+        if path.startswith("/v1/auth/") or not path.startswith("/v1/"):
+            limits.public(host, path)
+            return
+        try:
+            # Never grant a separate budget on the strength of a header alone.
+            # Handlers recheck authorization after potentially slow uploads.
+            session = await run_in_threadpool(store.authenticated, request)
+        except HTTPException:
+            limits.public(host, path)
+            raise
+        limits.member(session, audio)
+        if audio and session["account"] != config.audio_account_id:
+            fail(403, "audio_not_enabled")
 
     @app.middleware("http")
     async def boundaries(request, call_next):
-        audio = request.url.path.startswith("/v1/audio/")
+        path = request.scope["path"]
+        audio = path.startswith("/v1/audio/")
         maximum = 20_000_000 if audio else 512_000
         try:
             if int(request.headers.get("content-length", "0")) > maximum:
                 return JSONResponse({"detail": "request_too_large"}, 413)
         except ValueError:
             return JSONResponse({"detail": "invalid_length"}, 400)
-        if audio:
-            try:
-                identity = store.authenticated(request)
-                if identity["account"] != config.audio_account_id:
-                    fail(403, "audio_not_enabled")
-            except HTTPException as error:
-                return JSONResponse({"detail": error.detail}, error.status_code)
+        try:
+            await admit(request, path, audio)
+        except HTTPException as error:
+            return JSONResponse({"detail": error.detail}, error.status_code,
+                                headers={"Cache-Control": "no-store", **(error.headers or {})})
         # Read a bounded stream, including chunked requests without Content-Length.
         body = bytearray()
         async for chunk in request.stream():
@@ -257,15 +324,6 @@ def create_app(config: Config | None = None):
             if len(body) > maximum:
                 return JSONResponse({"detail": "request_too_large"}, 413)
         request._body = bytes(body)
-        ip = request.client.host if request.client else "unknown"
-        bucket = "auth" if request.url.path.startswith("/v1/auth/") else "api"
-        key, window = digest(ip + bucket), int(time.time()) // 60
-        with store.connect() as db:
-            db.execute("DELETE FROM limits WHERE window < ?", (window - 1,))
-            db.execute("INSERT INTO limits VALUES(?,?,1) ON CONFLICT(key) DO UPDATE SET count = CASE WHEN window = excluded.window THEN count + 1 ELSE 1 END, window = excluded.window", (key, window))
-            count = db.execute("SELECT count FROM limits WHERE key = ?", (key,)).fetchone()[0]
-        if count > (30 if bucket == "auth" else 600):
-            return JSONResponse({"detail": "try_later"}, 429, headers={"Retry-After": "60"})
         try:
             response = await call_next(request)
         except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError, ValueError):
@@ -366,12 +424,17 @@ def create_app(config: Config | None = None):
             return store.session(db, stored["account"], body.get("deviceName", "Телефон"))
 
     @app.post("/v1/auth/recover")
-    async def recover(request: Request):
+    def recover_legacy():
+        # A legacy client cannot retain the successor before the old key is revoked.
+        fail(409, "recovery_upgrade_required")
+
+    @app.post("/v1/auth/recover/prepare")
+    async def prepare_recovery(request: Request):
         body = await request.json()
         key = body.get("recoveryKey", "")
         if not isinstance(key, str) or not 40 <= len(key) <= 100:
             fail(401, "invalid_recovery_key")
-        next_key = secrets.token_urlsafe(32)
+        next_key, token = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             account = db.execute("SELECT id FROM accounts WHERE recovery = ?", (digest(key),)).fetchone()
@@ -380,18 +443,60 @@ def create_app(config: Config | None = None):
             account = account["id"]
             if body.get("expectedAccountId") not in (None, account):
                 fail(403, "wrong_account")
+            now = int(time.time())
+            db.execute("DELETE FROM challenges WHERE expires < ?", (now,))
+            if db.execute("SELECT COUNT(*) FROM challenges").fetchone()[0] >= 10000:
+                fail(429, "try_later")
+            db.execute("INSERT INTO challenges VALUES(?,?,?,?,?)",
+                       ("recovery:" + digest(token), digest(key) + digest(next_key),
+                        "recover", account, now + 300))
+        # These secrets stay inactive until the phone has stored both of them.
+        return {"accountId": account, "recoveryKey": next_key, "token": token}
+
+    @app.post("/v1/auth/recover/confirm")
+    async def confirm_recovery(request: Request):
+        body = await request.json()
+        token, next_key, account = (body.get(k) for k in ("token", "recoveryKey", "accountId"))
+        if not all(isinstance(s, str) and re.fullmatch(r"[a-zA-Z0-9_-]{43}", s) for s in (token, next_key)) or not isinstance(account, str):
+            fail(400, "invalid_recovery_attempt")
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            current = db.execute("SELECT recovery FROM accounts WHERE id=?", (account,)).fetchone()
+            if current is None:
+                fail(410, "recovery_expired")
+            if secrets.compare_digest(current["recovery"], digest(next_key)):
+                # The response may have been lost. Only the same active session
+                # can resume. Never reissue a revoked token or remove new passkeys.
+                active = db.execute("SELECT id,expires FROM sessions WHERE account=? AND hash=? AND expires>?",
+                                    (account, digest(token), now)).fetchone()
+                if active is None:
+                    fail(409, "recovery_session_expired")
+                return {"token": token, "sessionId": active["id"], "accountId": account,
+                        "expiresAt": active["expires"] * 1000, "audioAllowed": account == config.audio_account_id}
+            challenge = db.execute("SELECT challenge FROM challenges WHERE id=? AND mode='recover' AND account=? AND expires>?",
+                                   ("recovery:" + digest(token), account, now)).fetchone()
+            if challenge is None or not secrets.compare_digest(challenge["challenge"], current["recovery"] + digest(next_key)):
+                fail(410, "recovery_expired")
+            db.execute("DELETE FROM challenges WHERE account=?", (account,))
             db.execute("UPDATE accounts SET recovery = ? WHERE id = ?", (digest(next_key), account))
             db.execute("DELETE FROM sessions WHERE account = ?", (account,))
             # A lost device may still have a passkey. Recovery revokes all old keys.
             db.execute("DELETE FROM credentials WHERE account = ?", (account,))
-            return {**store.session(db, account, body.get("deviceName", "Телефон")), "recoveryKey": next_key}
+            return store.session(db, account, body.get("deviceName", "Телефон"), token=token)
 
     @app.get("/v1/account")
-    def account(request: Request):
+    def account(request: Request, audio: bool = False):
         session = store.authenticated(request)
         with store.connect() as db:
             sessions = [dict(r) for r in db.execute("SELECT id,name,created,expires FROM sessions WHERE account = ? AND expires > ? ORDER BY created DESC", (session["account"], int(time.time())))]
-        return {"accountId": session["account"], "journalSupported": True, "audioAllowed": session["account"] == config.audio_account_id, "sessions": sessions}
+            generation = db.execute("SELECT value FROM service_metadata WHERE key='restore_generation'").fetchone()
+            info = {"accountId": session["account"], "journalSupported": True,
+                    "audioAllowed": session["account"] == config.audio_account_id, "sessions": sessions,
+                    "restoreGeneration": generation["value"] if generation else ""}
+            if audio and info["audioAllowed"]:
+                info["audioFiles"] = [r["id"] for r in db.execute("SELECT id FROM audio WHERE account=?", (session["account"],))]
+        return info
 
     @app.delete("/v1/sessions/{identifier}")
     def revoke(identifier: str, request: Request):
@@ -413,6 +518,9 @@ def create_app(config: Config | None = None):
         accepted, conflicts, remove_audio = [], [], []
         with store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            generation = db.execute("SELECT value FROM service_metadata WHERE key='restore_generation'").fetchone()
+            if generation and body.get("restoreGeneration") != generation["value"]:
+                fail(409, "archive_update_required")
             total = db.execute("SELECT COALESCE(SUM(bytes),0) FROM records WHERE account = ?", (account,)).fetchone()[0]
             for raw, at in validated:
                 old = db.execute("SELECT * FROM records WHERE account = ? AND kind = ? AND id = ?", (account, raw["kind"], raw["id"])).fetchone()
@@ -424,7 +532,7 @@ def create_app(config: Config | None = None):
                     if raw["kind"] == "event" or old["revision"] != raw["revision"]:
                         conflicts.append(existing)
                         continue
-                elif raw["revision"] != 0:
+                elif raw["revision"] != 0 and not (generation and raw["kind"] == "note" and raw["deleted"]):
                     fail(409, "missing_base_revision")
                 data = store.pack(raw["data"])
                 total += len(data) - (old["bytes"] if old else 0)
@@ -482,42 +590,109 @@ def create_app(config: Config | None = None):
             zone = ZoneInfo(time_zone) if time_zone else None
         except (ZoneInfoNotFoundError, ValueError):
             fail(422, "invalid_time_zone")
-        with store.connect() as db:
-            rows = db.execute("SELECT * FROM records WHERE account = ? AND deleted = 0 AND kind IN ('event','sleep') AND at >= ? AND at < ? ORDER BY at,id", (account, start - 86400000, end)).fetchall()
-        groups, days, sleep, outcomes = {}, {}, {}, [0, 0, 0]
+        groups, days, sleep, outcomes = {}, {}, [], [0, 0, 0]
         snoozes = 0
         def day(at):
             if zone is not None:
                 return datetime.fromtimestamp(at / 1000, timezone.utc).astimezone(zone).strftime("%Y-%m-%d")
             return time.strftime("%Y-%m-%d", time.gmtime((at + offset_minutes * 60000) / 1000))
-        for row in rows:
-            data = store.unpack(row)["data"]
-            if row["kind"] == "sleep":
-                if row["at"] < start:
+        with store.connect() as db:
+            # One snapshot covers both the version and the records. Every edit,
+            # including a deletion, creates a new monotonically increasing seq.
+            db.execute("BEGIN")
+            latest = db.execute("SELECT COALESCE(MAX(seq),0) FROM records WHERE account=?", (account,)).fetchone()[0]
+            summary_key = (account, latest, start, end, time_zone, offset_minutes)
+            cached = store.cached_summary(summary_key)
+            if cached is not None:
+                return cached
+            rows = db.execute("SELECT at,data FROM records WHERE account=? AND kind='sleep' "
+                              "AND deleted=0 AND at>=? AND at<? ORDER BY at,id", (account, start, end))
+            for row in rows:
+                at = row["at"]
+                data = json.loads(store.cipher.decrypt(row["data"]))
+                sleep.append({"day": day(at), "at": at, "samples": 1,
+                              "hours": (at - data["bedAt"]) / 3600000,
+                              "sleepQuality": data["sleepQuality"], "wakeQuality": data["wakeQuality"]})
+
+            # Occurrence IDs are encrypted. Walk backwards only as far as
+            # needed to recover initial rings, even across multi-day alarms.
+            pending = set()
+            unlinked = 0
+            event_count = 0
+            first_event = None
+            rows = db.execute("SELECT at,data FROM records WHERE account=? AND kind='event' "
+                              "AND deleted=0 AND at<? ORDER BY at DESC,id DESC", (account, end))
+            for row in rows:
+                at = row["at"]
+                if at < start and not pending:
+                    break
+                data = json.loads(store.cipher.decrypt(row["data"]))
+                kind = data["type"]
+                if data["id"].startswith("preview:"):
                     continue
-                bucket = sleep.setdefault(day(row["at"]), [])
-                bucket.append(data)
-            else:
-                groups.setdefault((data["id"], data["occurrenceId"]), []).append(data)
-                if data["type"] == "snoozed" and row["at"] >= start:
-                    key = day(row["at"])
-                    days[key] = days.get(key, 0) + 1
-                    snoozes += 1
+                event_count += int(at >= start)
+                if kind in {"armed", "cancelled", "schedule_failed"}:
+                    continue
+                key = (data["id"], data["occurrenceId"])
+                if not all(key):
+                    unlinked += int(at >= start)
+                    continue
+                if at >= start:
+                    first_event = at
+                if at < start and key not in pending:
+                    continue
+                group = groups.setdefault(key, {"steps": [], "checks": []})
+                spent, count = data.get("snoozedMinutes", 0), data.get("snoozesUsed", 0)
+                if kind in {"fired", "ringing"}:
+                    group["checks"].append((count, spent, at, False))
+                    if count == 0 and spent == 0:
+                        group["begin"] = at
+                        pending.discard(key)
+                elif kind == "snoozed":
+                    group["steps"].append((count, spent, at))
+                    if at >= start:
+                        date = day(at)
+                        days[date] = days.get(date, 0) + 1
+                        snoozes += 1
+                elif at >= start and "finish" not in group:
+                    group["finish"] = (at, kind)
+                    group["checks"].append((count, spent, at, True))
+                if ("begin" not in group and
+                        (kind in {"fired", "ringing", "snoozed", "dismissed"} or count or spent)):
+                    pending.add(key)
+            rows.close()
         wake = {}
+        minutes = 0
+        unfinished = 0
+        durations = []
         for group in groups.values():
-            finish = next((e for e in reversed(group) if e["type"] in {"dismissed", "emergency", "emergency_dismissed", "timed_out", "missed"}), None)
-            begin = next((e for e in group if e["type"] in {"fired", "ringing"}), None)
-            if not finish or finish["at"] < start:
+            delta = snooze_minutes(group, start)
+            if delta is None:
+                minutes = None
+            elif minutes is not None:
+                minutes += delta
+            if "finish" not in group:
+                unfinished += 1
                 continue
-            category = 0 if finish["type"] == "dismissed" else 1 if finish["type"] in {"emergency", "emergency_dismissed"} else 2
+            finish, kind = group["finish"]
+            category = 0 if kind == "dismissed" else 1 if kind in {"emergency", "emergency_dismissed"} else 2
             outcomes[category] += 1
-            if category == 0 and begin and begin["at"] <= finish["at"]:
-                wake.setdefault(day(finish["at"]), []).append((finish["at"] - begin["at"]) / 60000)
-        return {"snoozes": snoozes, "outcomes": outcomes,
-                "snoozeDays": [{"day": k, "value": v} for k, v in sorted(days.items())],
-                "wakeDays": [{"day": k, "value": sum(v) / len(v), "samples": len(v)} for k, v in sorted(wake.items())],
-                "sleepDays": [{"day": k, "hours": sum((e["wokeAt"] - e["bedAt"]) / 3600000 for e in v) / len(v),
-                               "sleepQuality": sum(e["sleepQuality"] for e in v) / len(v), "wakeQuality": sum(e["wakeQuality"] for e in v) / len(v), "samples": len(v)} for k, v in sorted(sleep.items())]}
+            if category == 0 and "begin" in group and group["begin"] < finish:
+                duration = (finish - group["begin"]) / 60000
+                durations.append(duration)
+                wake.setdefault(day(finish), []).append(duration)
+        result = {
+            "summaryVersion": 2, "eventCount": event_count, "firstEvent": first_event,
+            "unfinished": unfinished, "unlinked": unlinked,
+            "snoozes": snoozes, "outcomes": outcomes, "snoozedMinutes": minutes,
+            "medianWakeMinutes": median(durations) if durations else None,
+            "snoozeDays": [{"day": k, "value": v} for k, v in sorted(days.items())],
+            "wakeDays": [{"day": k, "value": sum(v) / len(v), "samples": len(v)}
+                         for k, v in sorted(wake.items())],
+            "sleepDays": sleep,
+        }
+        store.save_summary(summary_key, result)
+        return result
 
     @app.put("/v1/audio/{identifier}")
     async def upload_audio(identifier: str, request: Request):
@@ -575,7 +750,12 @@ def create_app(config: Config | None = None):
             fail(403, "fresh_sign_in_required")
         with store.connect() as db:
             rows = db.execute("SELECT file FROM audio WHERE account = ?", (session["account"],)).fetchall()
+            db.execute("DELETE FROM challenges WHERE account = ?", (session["account"],))
             db.execute("DELETE FROM accounts WHERE id = ?", (session["account"],))
+        with store._summary_lock:
+            for key in list(store._summaries):
+                if key[0] == session["account"]:
+                    del store._summaries[key]
         for row in rows:
             (store.audio / row["file"]).unlink(missing_ok=True)
         return {"ok": True}

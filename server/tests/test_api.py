@@ -72,6 +72,13 @@ class ApiTest(unittest.TestCase):
     def sync(self, records, headers=None):
         return self.client.post('/v1/sync', headers=headers or self.headers, json={'records': records})
 
+    def prepare(self, **options):
+        return self.client.post('/v1/auth/recover/prepare',
+                                json={'recoveryKey': self.identity['recoveryKey'], **options})
+
+    def confirm(self, attempt):
+        return self.client.post('/v1/auth/recover/confirm', json=attempt)
+
     def enable_audio(self):
         self.client.close()
         self.app = create_app(replace(self.config, audio_account_id=self.identity['accountId']))
@@ -103,7 +110,7 @@ class ApiTest(unittest.TestCase):
         fresh = {}
         def verify_then_recover(**kwargs):
             verified = verify_registration_response(**kwargs)
-            response = self.client.post('/v1/auth/recover', json={'recoveryKey': self.identity['recoveryKey']})
+            response = self.confirm(self.prepare().json())
             self.assertEqual(response.status_code, 200)
             fresh.update(response.json())
             return verified
@@ -120,10 +127,10 @@ class ApiTest(unittest.TestCase):
             create_app(replace(self.config, data_key=Fernet.generate_key()))
 
     def test_recovery_of_a_different_bound_account_does_not_revoke_access(self):
-        response = self.client.post('/v1/auth/recover', json={'recoveryKey': self.identity['recoveryKey'], 'expectedAccountId': 'different-account'})
+        response = self.prepare(expectedAccountId='different-account')
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.client.get('/v1/account', headers=self.headers).status_code, 200)
-        result = self.client.post('/v1/auth/recover', json={'recoveryKey': self.identity['recoveryKey'], 'expectedAccountId': self.identity['accountId']})
+        result = self.confirm(self.prepare(expectedAccountId=self.identity['accountId']).json())
         self.assertEqual(result.status_code, 200)
 
     def test_day_buckets_use_timezone_rules_across_dst(self):
@@ -162,14 +169,97 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(result.status_code, 400)
 
     def test_recovery_rotates_secret_and_revokes_old_access(self):
-        result = self.client.post('/v1/auth/recover', json={'recoveryKey': self.identity['recoveryKey']})
-        self.assertEqual(result.status_code, 200, result.text)
-        self.assertNotEqual(result.json()['recoveryKey'], self.identity['recoveryKey'])
+        attempt = self.prepare().json()
+        result = self.confirm(attempt)
+        self.assertEqual(result.status_code, 200)
+        self.assertTrue(attempt['recoveryKey'] != self.identity['recoveryKey'])
         self.assertEqual(self.client.get('/v1/account', headers=self.headers).status_code, 401)
-        self.assertEqual(self.client.post('/v1/auth/recover', json={'recoveryKey': self.identity['recoveryKey']}).status_code, 401)
+        self.assertEqual(self.prepare().status_code, 401)
+        self.assertEqual(self.prepare(recoveryKey=attempt['recoveryKey']).status_code, 200)
         with self.app.state.store.connect() as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM credentials').fetchone()[0], 0)
-            self.assertNotEqual(db.execute('SELECT recovery FROM accounts').fetchone()[0], result.json()['recoveryKey'])
+            self.assertTrue(db.execute('SELECT recovery FROM accounts').fetchone()[0] == digest(attempt['recoveryKey']))
+
+    def test_prepare_only_and_legacy_recovery_never_revoke_credentials(self):
+        self.assertEqual(self.client.post('/v1/auth/recover', json={'recoveryKey': self.identity['recoveryKey']}).status_code, 409)
+        attempt = self.prepare().json()
+        with self.app.state.store.connect() as db:
+            row = db.execute("SELECT id, challenge FROM challenges WHERE mode='recover'").fetchone()
+            self.assertTrue(attempt['token'] not in row['id'] and attempt['recoveryKey'] not in row['challenge'])
+            db.execute("UPDATE challenges SET expires=0 WHERE mode='recover'")
+        self.assertEqual(self.confirm(attempt).status_code, 410)
+        self.assertEqual(self.client.get('/v1/account', headers=self.headers).status_code, 200)
+        self.assertEqual(self.prepare().status_code, 200)
+
+    def test_lost_prepare_and_confirm_responses_survive_restarts(self):
+        def reopen():
+            self.client.close()
+            self.app = create_app(self.config)
+            self.client = TestClient(self.app)
+
+        # Drop the entire first prepare payload. Neither access method changed.
+        self.assertEqual(self.prepare().status_code, 200)
+        reopen()
+        self.assertEqual(self.client.get('/v1/account', headers=self.headers).status_code, 200)
+        options = self.client.post('/v1/auth/login/options').json()
+        login = self.client.post('/v1/auth/login/verify', json={
+            'challengeId': options['challengeId'],
+            'credential': self.auth.authentication(options['options']),
+        })
+        self.assertEqual(login.status_code, 200)
+        attempt = self.prepare().json()
+        replacement = {'Authorization': 'Bearer ' + attempt['token']}
+        self.assertEqual(self.client.get('/v1/account', headers=replacement).status_code, 401)
+
+        # Commit, lose the confirmation response, and resume with the staged
+        # pair after the service has restarted against the same temporary DB.
+        self.assertEqual(self.confirm(attempt).status_code, 200)
+        reopen()
+        for _ in range(2):
+            self.assertEqual(self.confirm(attempt).status_code, 200)
+        self.assertEqual(self.client.get('/v1/account', headers=replacement).status_code, 200)
+        self.assertEqual(self.client.get('/v1/account', headers=self.headers).status_code, 401)
+        with self.app.state.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM sessions').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM credentials').fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM challenges WHERE mode='recover'").fetchone()[0], 0)
+
+    def test_failed_confirm_transaction_preserves_existing_access_and_retry(self):
+        attempt = self.prepare().json()
+        replacement = {'Authorization': 'Bearer ' + attempt['token']}
+        # Fail at the last step, after revocation statements but before commit.
+        store = self.app.state.store
+        with patch.object(store, 'session', side_effect=ValueError('session unavailable')):
+            self.assertEqual(self.confirm(attempt).status_code, 400)
+        self.assertEqual(self.client.get('/v1/account', headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.get('/v1/account', headers=replacement).status_code, 401)
+        with store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM credentials').fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM challenges WHERE mode='recover'").fetchone()[0], 1)
+        self.assertEqual(self.prepare().status_code, 200)
+        self.assertEqual(self.confirm(attempt).status_code, 200)
+        self.assertEqual(self.client.get('/v1/account', headers=replacement).status_code, 200)
+
+    def test_lost_recovery_reply_and_parallel_attempts_are_safe(self):
+        first, second = self.prepare().json(), self.prepare().json()
+        self.assertEqual(self.confirm({**first, 'recoveryKey': second['recoveryKey']}).status_code, 410)
+        self.assertEqual(self.confirm(first).status_code, 200)  # discard the reply
+        self.assertEqual(self.confirm(second).status_code, 410)
+        reply = self.confirm(first)
+        self.assertEqual(reply.status_code, 200)
+        self.assertTrue(reply.json()['token'] == first['token'])
+        headers = {'Authorization': 'Bearer ' + first['token']}
+        options = self.client.post('/v1/auth/register/options', headers=headers).json()
+        result = self.client.post('/v1/auth/register/verify', headers=headers, json={
+            'challengeId': options['challengeId'], 'credential': Authenticator().registration(options['options'])})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.confirm(first).json()['sessionId'], reply.json()['sessionId'])
+        with self.app.state.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM credentials').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM sessions').fetchone()[0], 1)
+        self.client.delete('/v1/sessions/' + reply.json()['sessionId'], headers=headers)
+        self.assertEqual(self.confirm(first).status_code, 409)
+        self.assertEqual(self.client.get('/v1/account', headers=headers).status_code, 401)
 
     def test_isolation_and_idempotency(self):
         other = self.register(Authenticator())
@@ -199,6 +289,124 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.sync([self.event(), invalid]).status_code, 422)
         self.assertEqual(self.client.get('/v1/bootstrap', headers=self.headers).json()['records'], [])
 
+    def test_multiple_sleep_episodes_keep_duration_and_ratings(self):
+        morning = 1793516400000
+        evening = morning + 8 * 3600000
+        def episode(identifier, wake, hours, rating):
+            return {'kind': 'sleep', 'id': identifier, 'revision': 0, 'deleted': False, 'data': {
+                'occurrenceId': identifier, 'wokeAt': wake, 'bedAt': wake - hours * 3600000,
+                'sleepQuality': rating, 'wakeQuality': rating}}
+        self.assertEqual(self.sync([episode("night", morning, 8, 4), episode("nap", evening, 1, 2)]).status_code, 200)
+        rows = self.client.get('/v1/summary', headers=self.headers).json()['sleepDays']
+        self.assertEqual([r['at'] for r in rows], [morning, evening])
+        self.assertEqual(rows[0]['day'], rows[1]['day'])
+        self.assertEqual([r['hours'] for r in rows], [8, 1])
+        self.assertEqual([r['sleepQuality'] for r in rows], [4, 2])
+        self.assertEqual([r['samples'] for r in rows], [1, 1])
+
+    def test_summary_deltas_ignore_minutes_before_period_and_zero_length_observations(self):
+        start = 1793516400000
+        def step(index, occurrence, minute, kind, count=0, spent=0):
+            record = self.event(index, start + minute * 60000, kind)
+            record['data'].update(occurrenceId=occurrence, snoozesUsed=count, snoozedMinutes=spent)
+            return record
+        rows = [step(1, 'a', -10, 'fired'),
+                step(2, 'a', -9, 'snoozed', 1, 5),
+                step(3, 'a', 1, 'snoozed', 2, 8),
+                step(4, 'a', 4, 'dismissed', 2, 8),
+                step(5, 'b', 5, 'fired'), step(6, 'b', 7, 'dismissed'),
+                step(7, 'c', 8, 'fired'), step(8, 'c', 8, 'dismissed'),
+                step(9, 'd', 10, 'fired'), step(10, 'd', 12, 'emergency_dismissed'),
+                step(11, 'e', 14, 'fired'), step(12, 'e', 17, 'dismissed')]
+        self.assertEqual(self.sync(rows).status_code, 200)
+        result = self.client.get('/v1/summary', params={'start': start}, headers=self.headers).json()
+        self.assertEqual(result['snoozes'], 1)
+        self.assertEqual(result['snoozedMinutes'], 3)
+        self.assertEqual(result['medianWakeMinutes'], 3)
+        self.assertEqual(result['outcomes'], [4, 1, 0])
+        self.assertEqual(result['wakeDays'][0]['samples'], 3)
+        self.assertAlmostEqual(result['wakeDays'][0]['value'], 19 / 3)
+        full = self.client.get('/v1/summary', headers=self.headers).json()
+        self.assertEqual(full['snoozedMinutes'], 8)
+        self.assertEqual(self.sync([step(13, 'legacy', 25, 'snoozed')]).status_code, 200)
+        self.assertIsNone(self.client.get('/v1/summary', headers=self.headers).json()['snoozedMinutes'])
+
+    def test_summary_chains_cross_days_with_repeated_rings_and_partial_records(self):
+        start = 1793516400000
+
+        def step(i, key, minute, kind, n=0, spent=0):
+            row = self.event(i, start + minute * 60000, kind)
+            row['data'].update(occurrenceId=key, snoozesUsed=n, snoozedMinutes=spent)
+            return row
+
+        rows = [step(1, 'a', -3000, 'fired'),
+                step(2, 'a', -1600, 'snoozed', 1, 4),
+                step(3, 'a', 0, 'fired', 1, 4),
+                step(4, 'a', 1, 'snoozed', 2, 11),
+                step(5, 'a', 8, 'fired', 2, 11),
+                step(6, 'a', 9, 'dismissed', 2, 11),
+                step(7, 'b', 60, 'fired'),
+                step(8, 'b', 65, 'dismissed'),
+                step(9, 'open', 70, 'fired'),
+                step(10, 'extra', 90, 'snoozed', 1, 10),
+                step(11, 'other', -1500, 'snoozed', 1, 3)]
+        self.assertEqual(self.sync(rows[::-1]).status_code, 200)
+        params = dict(start=start, end=start + 90 * 60000, time_zone='Europe/Berlin')
+
+        def summary():
+            return self.client.get('/v1/summary', params=params, headers=self.headers).json()
+
+        result = summary()
+        self.assertEqual(result['summaryVersion'], 2)
+        self.assertEqual(result['eventCount'], 7)
+        self.assertEqual(result['snoozes'], 1)
+        self.assertEqual(result['snoozedMinutes'], 7)
+        self.assertEqual(result['unfinished'], 1)
+        self.assertEqual(result['outcomes'], [2, 0, 0])
+        self.assertEqual(result['medianWakeMinutes'], (3009 + 5) / 2)
+        self.assertEqual(sum(r['samples'] for r in result['wakeDays']), 2)
+        missing = [step(12, 'gap', 20, 'fired', 1, 5),
+                   step(13, 'gap', 24, 'dismissed', 1, 5)]
+        self.assertEqual(self.sync(missing).status_code, 200)
+        result = summary()
+        self.assertEqual(result['outcomes'], [3, 0, 0])
+        self.assertIsNone(result['snoozedMinutes'])
+        self.assertEqual(result['medianWakeMinutes'], 1507)
+
+    def test_summary_uses_historical_offset_at_midnight(self):
+        # Berlin, 00:30 local before and after the spring time change.
+        from datetime import datetime
+        stamps = [int(datetime.fromisoformat(t).timestamp() * 1000)
+                  for t in ('2026-03-28T23:30:00+00:00', '2026-03-29T22:30:00+00:00')]
+        self.assertEqual(self.sync([self.event(i, at) for i, at in enumerate(stamps)]).status_code, 200)
+        result = self.client.get('/v1/summary?time_zone=Europe%2FBerlin', headers=self.headers).json()
+        self.assertEqual(result['snoozeDays'], [{'day': '2026-03-29', 'value': 1},
+                                                {'day': '2026-03-30', 'value': 1}])
+
+    def test_summary_cache_respects_identity_period_zone_edits_and_revocation(self):
+        store = self.app.state.store
+        def summary(**params):
+            return self.client.get('/v1/summary', params=params, headers=self.headers).json()
+        self.assertEqual(self.sync([self.event()]).status_code, 200)
+        with patch.object(store, 'save_summary', wraps=store.save_summary) as save:
+            self.assertEqual(summary()['snoozes'], 1)
+            self.assertEqual(summary()['snoozes'], 1)
+            self.assertEqual(save.call_count, 1)
+            self.assertEqual(summary(end=1793200000000)['snoozes'], 0)
+            self.assertEqual(summary(time_zone='Europe/Berlin')['snoozes'], 1)
+            self.assertEqual(save.call_count, 3)
+            other = self.register(Authenticator())
+            headers = {'Authorization': 'Bearer ' + other['token']}
+            self.assertEqual(self.client.get('/v1/summary', headers=headers).json()['snoozes'], 0)
+            self.assertEqual(self.sync([self.event(2)]).status_code, 200)
+            self.assertEqual(summary()['snoozes'], 2)
+            for i in range(20):
+                summary(start=i)
+            self.assertLessEqual(len(store._summaries), 16)
+            self.assertEqual(self.client.delete('/v1/account', headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.get('/v1/summary', headers=self.headers).status_code, 401)
+            self.assertFalse(any(k[0] == self.identity['accountId'] for k in store._summaries))
+
     def test_history_more_than_500_and_complete_summary(self):
         for chunk in range(6):
             self.assertEqual(self.sync([self.event(chunk * 100 + i) for i in range(100)]).status_code, 200)
@@ -220,6 +428,9 @@ class ApiTest(unittest.TestCase):
         fired = self.event(1, start - 60000, 'fired')
         dismissed = self.event(2, start + 120000, 'dismissed')
         dismissed['data']['occurrenceId'] = fired['data']['occurrenceId']
+        # The generic event fixture represents generation one (a re-ring).
+        for record in (fired, dismissed):
+            record['data'].update(snoozesUsed=0, snoozedMinutes=0)
         self.sync([fired, dismissed])
         result = self.client.get('/v1/summary', params={'start': start, 'end': start + 180000}, headers=self.headers).json()
         self.assertEqual(result['outcomes'], [1, 0, 0])
@@ -239,6 +450,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(self.sync([payload]).status_code, 200)
         audio = b'1234ftypM4A ' + b'private-voice-data' * 10
         self.assertEqual(self.client.put('/v1/audio/' + identifier, headers=self.headers, content=audio).status_code, 200)
+        self.assertNotIn('audioFiles', self.client.get('/v1/account', headers=self.headers).json())
+        self.assertEqual(self.client.get('/v1/account?audio=true', headers=self.headers).json()['audioFiles'], [identifier])
         self.assertEqual(self.client.get('/v1/audio/' + identifier, headers=self.headers).content, audio)
         other = self.register(Authenticator())
         headers = {'Authorization': 'Bearer ' + other['token']}
