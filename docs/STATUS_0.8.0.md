@@ -1,5 +1,7 @@
 # Five More 0.8.0 — implementation and verification
 
+> Исторический документ. Текущие сценарии приведены в [описании приложения](../README.md) и [проверке телефона](PILOT.md).
+
 The accepted scope is [IMPLEMENTATION_0.8.0.md](IMPLEMENTATION_0.8.0.md).
 Installation candidate: **0.8.1+12**, including the 0.8.0 scope and a DST boundary correction. Existing 0.7.0 alarms retain challenge mode and their
 settings; new alarms use normal dismissal. No new statistics-sync schema or

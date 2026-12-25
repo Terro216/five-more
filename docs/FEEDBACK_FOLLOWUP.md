@@ -1,5 +1,7 @@
 # Follow-up: challenges, sleep review, photo framing and countdown
 
+> Исторический документ. Текущие сценарии приведены в [описании приложения](../README.md) и [проверке телефона](PILOT.md).
+
 Changes prepared for the next app release; no store publication is implied.
 
 - Mirror phrases: fetch a rotating selection of authors, books and films from

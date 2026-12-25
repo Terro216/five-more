@@ -42,8 +42,8 @@ jobs:
       - run: dart format --output=none --set-exit-if-changed lib test tool
       - run: flutter analyze
       - run: flutter test
-      - name: Sleep regularity across DST
-        run: flutter test test/sleep_080_test.dart --plain-name "DST boundary uses offset at estimated bedtime"
+      - name: Sleep and alarm history across DST
+        run: flutter test test/sleep_080_test.dart test/history_analytics_test.dart test/history_cache_test.dart
         env:
           TZ: Europe/Berlin
           FIVE_MORE_DST_TEST: 'true'

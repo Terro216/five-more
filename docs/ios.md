@@ -32,8 +32,8 @@ build phase and provide `NSAlarmKitUsageDescription` in Info.plist.
   action guards are cleaned during status reads; missing transient instances
   get a one-day grace period for delayed system intents before being pruned.
 - A test alarm gets a separate `preview:<UUID>` logical identifier and system
-  UUID. `testAlarm` accepts an optional integer `delaySeconds` from 5 through 60
-  (default 5), and returns the preview `alarm.id` and exact `nextAt`. It never
+  UUID. `testAlarm` accepts an optional integer `delaySeconds` from 1 through 60
+  (the checklist defaults to 20), and returns the preview `alarm.id` and exact `nextAt`. It never
   edits the original configuration. An existing registered test, including a
   snoozed test, rejects another start with `test_alarm_active`.
 - `cancelTestAlarm` accepts only the returned nonempty `preview:` identifier.
@@ -56,8 +56,8 @@ opening it is not proof of authorization.
 ## Intentional platform differences
 
 **iOS does not enforce solving a challenge before stopping the system alarm.**
-The AlarmKit Stop button remains available and is recorded as
-`emergency_dismissed`. The bridge returns `challengeEnforced: false` so the UI
+The AlarmKit Stop button remains available. A normal alarm records
+`dismissed`. A challenge alarm records `emergency_dismissed` for system Stop. The bridge returns `challengeEnforced: false` so the UI
 can state this honestly. The custom secondary `Задание` action opens the app;
 its intent never calls `stop`. The app stops the alarm after challenge success
 or a confirmed emergency exit. Device testing must verify whether each iOS
@@ -71,6 +71,7 @@ AlarmKit does not execute arbitrary app code when an alarm starts sounding.
 The event history records alert observations and intent interactions. The
 native `firedAt` field is the first observed time, not proof of the precise
 sound start time. It is not a complete delivery audit when the app never runs.
+NFC challenges and the local ZIP exporter are Android-only.
 
 ## Required device checks before relying on the alarm
 
