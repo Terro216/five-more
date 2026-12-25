@@ -71,6 +71,10 @@ void main() {
       gateway.nativeAlarms[alarm.id] = alarm;
       await controller.initialize(startPolling: false);
       await controller.deleteAlarm(alarm.id);
+      expect(gateway.nativeAlarms, isEmpty);
+      // A stale snapshot from an older native implementation must not
+      // reinsert a disabled entry after deleting the alarm.
+      gateway.nativeAlarms[alarm.id] = alarm.copyWith(enabled: false);
       await controller.refreshStatus();
       expect(controller.alarms, isEmpty);
       expect(gateway.nativeAlarms[alarm.id]!.enabled, isFalse);

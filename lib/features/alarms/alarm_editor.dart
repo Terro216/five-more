@@ -17,6 +17,7 @@ import '../../widgets/time_composer.dart';
 import '../challenges/challenge_models.dart';
 import '../challenges/challenge_screen.dart';
 import '../challenges/phrase_settings.dart';
+import '../challenges/nfc_task.dart';
 import '../challenges/physical_tasks.dart';
 import 'alarm_schedule_notice.dart';
 import 'background_editor.dart';
@@ -133,6 +134,35 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
     if (_saving) return;
     if (_dirty || _nap) {
       await _save(enable: false);
+      if (!mounted || _allowPop || _error == null) return;
+      final discard = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          scrollable: true,
+          title: Text(context.strings.discardTitle),
+          content: Text(_error!),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(context.strings.continueEditing),
+            ),
+            TextButton(
+              key: const ValueKey('discard-editor'),
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(context.strings.discardChanges),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || discard != true) return;
+      try {
+        await (await SharedPreferences.getInstance()).remove(_draftKey);
+      } catch (_) {
+        // A storage failure must not trap the user in the editor.
+      }
+      if (!mounted) return;
+      setState(() => _allowPop = true);
+      Navigator.of(context).pop();
     } else {
       setState(() => _allowPop = true);
       if (mounted) Navigator.of(context).pop();
@@ -161,17 +191,20 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
       setState(() => _error = appStrings.finishEnteringTheTime);
       return;
     }
-    if (_draft.requiresChallenge &&
-        (_draft.challengeKind == ChallengeKind.qr ||
-            (_draft.challengeKind == ChallengeKind.mixed &&
-                _draft.mixOrder.contains(ChallengeKind.qr))) &&
-        _draft.qrValue.isEmpty) {
+    if (_draft.uses(ChallengeKind.nfc) &&
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(_draft.nfcDigest)) {
+      setState(() => _error = appStrings.nfcNeeded);
+      return;
+    }
+    if (_draft.uses(ChallengeKind.qr) && _draft.qrValue.isEmpty) {
       setState(() => _error = appStrings.registerAQrCodeFirst);
       return;
     }
     if (_nap) {
-      final at = widget.controller.now.add(Duration(minutes: _napMinutes));
+      final start = widget.controller.now;
+      final at = start.add(Duration(minutes: _napMinutes));
       _draft = _draft.copyWith(
+        armedAt: start,
         hour: at.hour,
         minute: at.minute,
         weekdays: const [],
@@ -185,7 +218,7 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
     final result = await widget.controller.saveAlarm(
       _draft.copyWith(
         title: _title.text == _draft.title ? _draft.title : _title.text.trim(),
-        enabled: enable || (widget.alarm?.enabled ?? true),
+        enabled: enable || widget.alarm?.enabled == true,
       ),
     );
     if (!mounted) return;
@@ -216,6 +249,7 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
           kind: _draft.challengeKind,
           order: _draft.mixOrder,
           qrValue: _draft.qrValue,
+          nfcDigest: _draft.nfcDigest,
           difficulty: _draft.difficultyForSnoozes(_practiceSnoozes),
           practice: true,
           onComplete: () => Navigator.of(context).pop(),
@@ -313,7 +347,9 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
               if (!widget.controller.device.supported)
                 _Note(
                   icon: Icons.info_outline_rounded,
-                  text: context.strings.draftPreviewNotice,
+                  text:
+                      widget.controller.device.error ??
+                      context.strings.draftPreviewNotice,
                 ),
               SegmentedButton<bool>(
                 showSelectedIcon: false,
@@ -339,7 +375,9 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 16),
                 child: Text(
-                  _nap
+                  !widget.controller.device.supported
+                      ? context.strings.previewTimeOnly
+                      : _nap
                       ? context.strings.ringsAt(
                           clockLabel(
                             TimeOfDay.fromDateTime(
@@ -505,131 +543,140 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                     if (_draft.challengeKind == ChallengeKind.mirror ||
                         _draft.challengeKind == ChallengeKind.mixed)
                       const PhraseSettings(),
-                    ...ChallengeKind.values.map(
-                      (kind) => Semantics(
-                        key: ValueKey('challenge-kind-${kind.name}'),
-                        button: true,
-                        selected: _draft.challengeKind == kind,
-                        enabled: !_saving,
-                        label: '${kind.label}. ${kind.description}',
-                        excludeSemantics: true,
-                        onTap: _saving
-                            ? null
-                            : () => setState(
-                                () => _updateDraft(
-                                  _draft.copyWith(challengeKind: kind),
+                    ...ChallengeKind.values
+                        .where(_available)
+                        .map(
+                          (kind) => Semantics(
+                            key: ValueKey('challenge-kind-${kind.name}'),
+                            button: true,
+                            selected: _draft.challengeKind == kind,
+                            enabled: !_saving,
+                            label: '${kind.label}. ${kind.description}',
+                            excludeSemantics: true,
+                            onTap: _saving
+                                ? null
+                                : () => setState(
+                                    () => _updateDraft(
+                                      _draft.copyWith(challengeKind: kind),
+                                    ),
+                                  ),
+                            child: ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              leading: Icon(
+                                challengeIcon(kind),
+                                color: context.palette.muted,
+                              ),
+                              title: Text(kind.label),
+                              subtitle: Text(
+                                kind.description,
+                                style: TextStyle(
+                                  color: context.palette.muted,
+                                  height: 1.4,
                                 ),
                               ),
-                        child: ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: Icon(
-                            challengeIcon(kind),
-                            color: context.palette.muted,
-                          ),
-                          title: Text(kind.label),
-                          subtitle: Text(
-                            kind.description,
-                            style: TextStyle(
-                              color: context.palette.muted,
-                              height: 1.4,
-                            ),
-                          ),
-                          trailing: Icon(
-                            _draft.challengeKind == kind
-                                ? Icons.radio_button_checked_rounded
-                                : Icons.radio_button_unchecked_rounded,
-                            color: _draft.challengeKind == kind
-                                ? context.palette.morning
-                                : context.palette.muted,
-                          ),
-                          onTap: _saving
-                              ? null
-                              : () => setState(
-                                  () => _updateDraft(
-                                    _draft.copyWith(challengeKind: kind),
-                                  ),
-                                ),
-                        ),
-                      ),
-                    ),
-                    if (_draft.challengeKind == ChallengeKind.mixed)
-                      _mixSettings(),
-                    if (_draft.challengeKind == ChallengeKind.qr ||
-                        _draft.mixOrder.contains(ChallengeKind.qr))
-                      _qrSettings(),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: ChallengeDifficulty.values
-                          .map(
-                            (level) => ChoiceChip(
-                              label: Text(level.label),
-                              selected: _draft.difficulty == level,
-                              onSelected: _saving
+                              trailing: Icon(
+                                _draft.challengeKind == kind
+                                    ? Icons.radio_button_checked_rounded
+                                    : Icons.radio_button_unchecked_rounded,
+                                color: _draft.challengeKind == kind
+                                    ? context.palette.morning
+                                    : context.palette.muted,
+                              ),
+                              onTap: _saving
                                   ? null
-                                  : (_) => setState(
+                                  : () => setState(
                                       () => _updateDraft(
-                                        _draft.copyWith(difficulty: level),
+                                        _draft.copyWith(challengeKind: kind),
                                       ),
                                     ),
                             ),
-                          )
-                          .toList(),
-                    ),
-                    const SizedBox(height: 10),
-                    SwitchListTile.adaptive(
-                      key: const ValueKey('escalate-on-snooze'),
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(context.strings.harderAfterEachSnooze),
-                      subtitle: Text(
-                        _draft.snoozeBudget == 0
-                            ? context.strings.snoozingIsTurnedOff
-                            : context
-                                  .strings
-                                  .eachSnoozeRaisesTheDifficultyByOne,
-                        style: TextStyle(
-                          color: context.palette.muted,
-                          fontSize: 12,
-                          height: 1.5,
-                        ),
-                      ),
-                      value: _draft.escalateOnSnooze,
-                      onChanged: _saving || _draft.snoozeBudget == 0
-                          ? null
-                          : (value) => setState(
-                              () => _updateDraft(
-                                _draft.copyWith(escalateOnSnooze: value),
-                              ),
-                            ),
-                    ),
-                    if (_draft.escalateOnSnooze && _draft.snoozeBudget > 0) ...[
-                      if (_practiceStages.length > 1) ...[
-                        const SizedBox(height: 18),
-                        DropdownButtonFormField<int>(
-                          key: ValueKey('practice-stage-$_practiceSnoozes'),
-                          initialValue: _practiceSnoozes,
-                          isExpanded: true,
-                          decoration: InputDecoration(
-                            labelText: context.strings.chooseARingToTry,
                           ),
-                          items: _practiceStages
-                              .map(
-                                (used) => DropdownMenuItem(
-                                  value: used,
-                                  child: Text(
-                                    '${_stageLabel(used)} · ${_draft.difficultyForSnoozes(used).label}',
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: _saving
-                              ? null
-                              : (value) => setState(
-                                  () => _practiceSnoozes = value ?? 0,
-                                ),
                         ),
+                    if (_draft.challengeKind == ChallengeKind.mixed)
+                      _mixSettings(),
+                    if (_draft.uses(ChallengeKind.qr)) _qrSettings(),
+                    if (_draft.uses(ChallengeKind.nfc)) _nfcSettings(),
+                    const SizedBox(height: 8),
+                    if (_draft.fixedChallenge)
+                      Text(
+                        context.strings.fixedDifficulty,
+                        style: TextStyle(color: context.palette.muted),
+                      )
+                    else ...[
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: ChallengeDifficulty.values
+                            .map(
+                              (level) => ChoiceChip(
+                                label: Text(level.label),
+                                selected: _draft.difficulty == level,
+                                onSelected: _saving
+                                    ? null
+                                    : (_) => setState(
+                                        () => _updateDraft(
+                                          _draft.copyWith(difficulty: level),
+                                        ),
+                                      ),
+                              ),
+                            )
+                            .toList(),
+                      ),
+                      const SizedBox(height: 10),
+                      SwitchListTile.adaptive(
+                        key: const ValueKey('escalate-on-snooze'),
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(context.strings.harderAfterEachSnooze),
+                        subtitle: Text(
+                          _draft.snoozeBudget == 0
+                              ? context.strings.snoozingIsTurnedOff
+                              : context
+                                    .strings
+                                    .eachSnoozeRaisesTheDifficultyByOne,
+                          style: TextStyle(
+                            color: context.palette.muted,
+                            fontSize: 12,
+                            height: 1.5,
+                          ),
+                        ),
+                        value: _draft.escalateOnSnooze,
+                        onChanged: _saving || _draft.snoozeBudget == 0
+                            ? null
+                            : (value) => setState(
+                                () => _updateDraft(
+                                  _draft.copyWith(escalateOnSnooze: value),
+                                ),
+                              ),
+                      ),
+                      if (_draft.escalateOnSnooze &&
+                          _draft.snoozeBudget > 0) ...[
+                        if (_practiceStages.length > 1) ...[
+                          const SizedBox(height: 18),
+                          DropdownButtonFormField<int>(
+                            key: ValueKey('practice-stage-$_practiceSnoozes'),
+                            initialValue: _practiceSnoozes,
+                            isExpanded: true,
+                            decoration: InputDecoration(
+                              labelText: context.strings.chooseARingToTry,
+                            ),
+                            items: _practiceStages
+                                .map(
+                                  (used) => DropdownMenuItem(
+                                    value: used,
+                                    child: Text(
+                                      '${_stageLabel(used)} · ${_draft.difficultyForSnoozes(used).label}',
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: _saving
+                                ? null
+                                : (value) => setState(
+                                    () => _practiceSnoozes = value ?? 0,
+                                  ),
+                          ),
+                        ],
                       ],
                     ],
                     const SizedBox(height: 10),
@@ -662,11 +709,13 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                       if (v == 0 || v < _draft.snoozeMinutes) {
                         _invalidNumbers.remove('snooze');
                       }
-                      _draft = _draft.copyWith(
-                        snoozeBudgetMinutes: v,
-                        snoozeMinutes: v == 0
-                            ? _draft.snoozeMinutes
-                            : _draft.snoozeMinutes.clamp(1, v.clamp(1, 30)),
+                      _updateDraft(
+                        _draft.copyWith(
+                          snoozeBudgetMinutes: v,
+                          snoozeMinutes: v == 0
+                              ? _draft.snoozeMinutes
+                              : _draft.snoozeMinutes.clamp(1, v.clamp(1, 30)),
+                        ),
                       );
                     }),
                   ),
@@ -684,11 +733,13 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                         if (v > _draft.snoozeBudget) {
                           _invalidNumbers.remove('budget');
                         }
-                        _draft = _draft.copyWith(
-                          snoozeMinutes: v,
-                          snoozeBudgetMinutes: v > _draft.snoozeBudget
-                              ? v
-                              : _draft.snoozeBudget,
+                        _updateDraft(
+                          _draft.copyWith(
+                            snoozeMinutes: v,
+                            snoozeBudgetMinutes: v > _draft.snoozeBudget
+                                ? v
+                                : _draft.snoozeBudget,
+                          ),
                         );
                       }),
                     ),
@@ -902,7 +953,7 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
           ),
           enabled: !_saving && _draft.mixOrder.length < 12,
           itemBuilder: (_) => ChallengeKind.values
-              .where((k) => k != ChallengeKind.mixed)
+              .where((k) => k != ChallengeKind.mixed && _available(k))
               .map((k) => PopupMenuItem(value: k, child: Text(k.label)))
               .toList(),
           child: Padding(
@@ -916,6 +967,39 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
       ],
     ],
   );
+  bool _available(ChallengeKind k) =>
+      k != ChallengeKind.nfc || widget.controller.device.platform == 'android';
+
+  Widget _nfcSettings() => ListTile(
+    key: const ValueKey('nfc-pair'),
+    contentPadding: EdgeInsets.zero,
+    leading: const Icon(Icons.nfc),
+    title: Text(
+      _draft.nfcDigest.isEmpty ? appStrings.nfcRegister : appStrings.nfcChange,
+    ),
+    subtitle: Text(appStrings.nfcExplain),
+    trailing: _draft.nfcDigest.isEmpty
+        ? const Icon(Icons.chevron_right)
+        : IconButton(
+            tooltip: appStrings.nfcForget,
+            icon: const Icon(Icons.link_off),
+            onPressed: _saving
+                ? null
+                : () => setState(() => _draft = _draft.copyWith(nfcDigest: '')),
+          ),
+    onTap: _saving
+        ? null
+        : () async {
+            final digest = await pairNfcTag(context);
+            if (mounted && digest != null) {
+              setState(() {
+                _draft = _draft.copyWith(nfcDigest: digest);
+                _error = null;
+              });
+            }
+          },
+  );
+
   Widget _qrSettings() => ListTile(
     contentPadding: EdgeInsets.zero,
     leading: const Icon(Icons.qr_code_scanner_rounded),
@@ -925,7 +1009,15 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
           : appStrings.qrCodeRegistered,
     ),
     subtitle: Text(appStrings.qrLocationHint),
-    trailing: const Icon(Icons.chevron_right),
+    trailing: _draft.qrValue.isEmpty
+        ? const Icon(Icons.chevron_right)
+        : IconButton(
+            tooltip: appStrings.qrForget,
+            icon: const Icon(Icons.link_off),
+            onPressed: _saving
+                ? null
+                : () => setState(() => _draft = _draft.copyWith(qrValue: '')),
+          ),
     onTap: _saving
         ? null
         : () async {
@@ -971,15 +1063,9 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
         isExpanded: true,
         items:
             {
-                  ...{
-                    'system': appStrings.systemAlarmSound,
-                    'classic': appStrings.classicRing,
-                    'sunrise': appStrings.gentleSunrise,
-                    'arcade': appStrings.arcadeMorning,
-                    'pulse': appStrings.pulse,
-                  },
+                  ...alarmSounds,
                   if (_draft.sound.startsWith('file:'))
-                    _draft.sound: _draft.soundLabel,
+                    _draft.sound: _draft.displaySound,
                 }.entries
                 .map(
                   (e) => DropdownMenuItem(
@@ -995,15 +1081,7 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                   setState(
                     () => _draft = _draft.copyWith(
                       sound: v,
-                      soundLabel:
-                          {
-                            'system': appStrings.systemAlarmSound,
-                            'classic': appStrings.classicRing,
-                            'sunrise': appStrings.gentleSunrise,
-                            'arcade': appStrings.arcadeMorning,
-                            'pulse': appStrings.pulse,
-                          }[v] ??
-                          _draft.soundLabel,
+                      soundLabel: alarmSounds[v] ?? _draft.soundLabel,
                     ),
                   );
                 }
@@ -1108,6 +1186,7 @@ IconData challengeIcon(ChallengeKind kind) => switch (kind) {
   ChallengeKind.mirror => Icons.flip_rounded,
   ChallengeKind.captcha => Icons.password_rounded,
   ChallengeKind.qr => Icons.qr_code_scanner_rounded,
+  ChallengeKind.nfc => Icons.nfc_rounded,
   ChallengeKind.shake => Icons.vibration_rounded,
   ChallengeKind.maze => Icons.sports_esports_outlined,
   ChallengeKind.flags => Icons.flag_outlined,

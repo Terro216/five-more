@@ -37,15 +37,19 @@ class _FiveMoreAppState extends State<FiveMoreApp> with WidgetsBindingObserver {
     unawaited(AppLanguage.instance.load().catchError((Object _) {}));
   }
 
+  int _lifecycleEpoch = 0;
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    final epoch = ++_lifecycleEpoch;
     SyncService.instance.setForeground(false);
     if (state == AppLifecycleState.resumed) {
       _refreshLanguage();
       unawaited(
-        widget.controller.refreshStatus().then(
-          (_) => SyncService.instance.setForeground(true),
-        ),
+        widget.controller.refreshStatus().then((_) {
+          if (mounted && _lifecycleEpoch == epoch) {
+            SyncService.instance.setForeground(true);
+          }
+        }),
       );
     }
     if (state == AppLifecycleState.resumed) {
@@ -91,7 +95,14 @@ class _FiveMoreAppState extends State<FiveMoreApp> with WidgetsBindingObserver {
           // Above the Navigator so an open editor cannot cover an actual alarm.
           return Stack(
             children: [
-              ?child,
+              if (child != null)
+                ExcludeSemantics(
+                  excluding: ringing != null,
+                  child: ExcludeFocus(
+                    excluding: ringing != null,
+                    child: TickerMode(enabled: ringing == null, child: child),
+                  ),
+                ),
               if (ringing != null)
                 Positioned.fill(
                   child: HeroControllerScope.none(

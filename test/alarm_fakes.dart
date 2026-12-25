@@ -91,17 +91,24 @@ class FakeAlarmGateway implements AlarmGateway {
   ) async => const AlarmResult(ok: true);
 
   @override
-  Future<AlarmResult> cancel(String id) async {
+  Future<AlarmResult> cancel(String id, {bool remove = false}) async {
     cancelCalls.add(id);
     final old = nativeAlarms[id];
-    if (old != null) {
+    if (remove) {
+      nativeAlarms.remove(id);
+    } else if (old != null) {
       nativeAlarms[id] = old.copyWith(enabled: false, clearNextAt: true);
     }
     return const AlarmResult(ok: true);
   }
 
   @override
-  Future<AlarmResult> snooze(String id, {int? minutes}) async {
+  Future<AlarmResult> snooze(
+    String id, {
+    required String occurrenceId,
+    required int generation,
+    int? minutes,
+  }) async {
     snoozeCalls.add(id);
     ringing = null;
     return const AlarmResult(ok: true);

@@ -16,26 +16,35 @@ enum PhraseRefreshState { finished, recent, interrupted }
 enum QuoteSelection { regular, mixed, banterOnly }
 
 class PhraseRefresh {
-  const PhraseRefresh(this.state, {this.added = 0, this.incomplete = const []});
+  const PhraseRefresh(
+    this.state, {
+    this.added = 0,
+    this.incomplete = const [],
+    this.unreachable = const [],
+  });
 
   final PhraseRefreshState state;
   final int added;
   final List<QuoteSource> incomplete;
+  final List<QuoteSource> unreachable;
 }
 
 typedef _SourceCache = ({
   List<MirrorTextQuestion> quotes,
   DateTime? refreshAfter,
+  bool throttled,
   int page,
 });
 
 /// Downloads happen only on demand in settings. Challenges read local text.
 class PhraseLibrary extends ChangeNotifier {
-  PhraseLibrary({this.browser = kIsWeb});
+  PhraseLibrary({this.browser = kIsWeb, DateTime Function()? now})
+    : _now = now ?? DateTime.now;
 
   static final instance = PhraseLibrary();
   static const _cacheKey = 'phrases.quotes.v2';
   final bool browser;
+  final DateTime Function() _now;
   bool get english => appStrings.localeName == 'en';
   bool get supportsBanter => !browser && !english;
 
@@ -68,6 +77,29 @@ class PhraseLibrary extends ChangeNotifier {
     if (supportsBanter && selection != QuoteSelection.regular)
       QuoteSource.banter,
   ];
+
+  Map<QuoteSource, ({Duration remaining, bool throttled})> get pauses {
+    final now = _now();
+    final waiting = <QuoteSource, ({Duration remaining, bool throttled})>{};
+    for (final source in _selectedSources) {
+      final cached = _cache[source];
+      final until = cached?.refreshAfter;
+      if (cached == null || until == null || !until.isAfter(now)) continue;
+      waiting[source] = (
+        remaining: until.difference(now),
+        throttled: cached.throttled,
+      );
+    }
+    return waiting;
+  }
+
+  bool get canDownload =>
+      ready &&
+      enabled &&
+      !_ringing &&
+      !refreshing &&
+      !changingSetting &&
+      pauses.length < _selectedSources.length;
 
   Iterable<MirrorTextQuestion> get _downloaded sync* {
     for (final source in _selectedSources) {
@@ -144,6 +176,7 @@ class PhraseLibrary extends ChangeNotifier {
             quotes: quotes,
             page: stored['page'] as int? ?? 0,
             refreshAfter: until is String ? DateTime.tryParse(until) : null,
+            throttled: stored['throttled'] == true,
           );
         }
       }
@@ -193,11 +226,11 @@ class PhraseLibrary extends ChangeNotifier {
     if (!enabled || _ringing || refreshing || changingSetting) {
       return interrupted;
     }
-    final now = DateTime.now();
-    final sources = _selectedSources.where((source) {
-      final next = _cache[source]?.refreshAfter;
-      return next == null || !now.isBefore(next);
-    }).toList();
+    final now = _now();
+    final waiting = pauses;
+    final sources = _selectedSources
+        .where((s) => !waiting.containsKey(s))
+        .toList();
     if (sources.isEmpty) return const PhraseRefresh(PhraseRefreshState.recent);
 
     final generation = _generation;
@@ -228,10 +261,12 @@ class PhraseLibrary extends ChangeNotifier {
       if (!allowed()) return interrupted;
       final next = Map<QuoteSource, _SourceCache>.of(_cache);
       final incomplete = <QuoteSource>[];
+      final unreachable = <QuoteSource>[];
       for (var i = 0; i < sources.length; i++) {
         final source = sources[i];
         final batch = batches[i];
         if (batch.incomplete) incomplete.add(source);
+        if (batch.unreachable) unreachable.add(source);
         if (batch.quotes.isEmpty && batch.retryAfter == null) continue;
         final quotes = <String, MirrorTextQuestion>{};
         for (final quote in [...batch.quotes, ...?_cache[source]?.quotes]) {
@@ -240,13 +275,18 @@ class PhraseLibrary extends ChangeNotifier {
             () => quote,
           );
         }
+        // A manual batch of four random quotes can be repeated immediately.
+        // Keep the pause for large pages and honor provider limits in all modes.
         final delay =
             batch.retryAfter ??
-            (batch.incomplete ? Duration.zero : const Duration(minutes: 1));
+            (batch.incomplete || source == QuoteSource.banter
+                ? null
+                : const Duration(minutes: 1));
         next[source] = (
           quotes: quotes.values.toList(),
           page: (_cache[source]?.page ?? 0) + (batch.quotes.isEmpty ? 0 : 1),
-          refreshAfter: DateTime.now().add(delay),
+          refreshAfter: delay == null ? null : _now().toUtc().add(delay),
+          throttled: batch.retryAfter != null,
         );
       }
       if (batches.any(
@@ -259,6 +299,7 @@ class PhraseLibrary extends ChangeNotifier {
               entry.key.name: {
                 'page': entry.value.page,
                 'refreshAfter': entry.value.refreshAfter?.toIso8601String(),
+                'throttled': entry.value.throttled,
                 'quotes': [
                   for (final quote in entry.value.quotes)
                     {'text': quote.text, 'credit': quote.credit!.toJson()},
@@ -277,6 +318,7 @@ class PhraseLibrary extends ChangeNotifier {
         PhraseRefreshState.finished,
         added: after.difference(before).length,
         incomplete: incomplete,
+        unreachable: unreachable,
       );
     } catch (_) {
       if (!allowed()) return interrupted;

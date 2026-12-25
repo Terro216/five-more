@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart' show parseHttpDate;
 
 import '../features/challenges/challenge_models.dart';
 import '../models/quote_credit.dart';
@@ -13,6 +14,7 @@ import '../models/quote_credit.dart';
 typedef QuoteBatch = ({
   List<MirrorTextQuestion> quotes,
   bool incomplete,
+  bool unreachable,
   Duration? retryAfter,
 });
 
@@ -73,6 +75,7 @@ class QuoteDownloader {
         };
     final quotes = <MirrorTextQuestion>[];
     var incomplete = false;
+    var unreachable = false;
     Duration? retryAfter;
     for (final request in requests) {
       if (!allowed()) break;
@@ -86,10 +89,10 @@ class QuoteDownloader {
         retryAfter = error.delay;
         break;
       } on TimeoutException {
-        incomplete = true;
+        incomplete = unreachable = true;
         break;
       } on http.ClientException {
-        incomplete = true;
+        incomplete = unreachable = true;
         break;
       } on FormatException {
         incomplete = true;
@@ -97,7 +100,11 @@ class QuoteDownloader {
     }
     return (
       quotes: quotes,
-      incomplete: incomplete || quotes.isEmpty,
+      // Valid random quotes can all be too long for a typing task.
+      // Report no additions in that case, without inventing a network error.
+      incomplete:
+          incomplete || (quotes.isEmpty && source != QuoteSource.banter),
+      unreachable: unreachable,
       retryAfter: retryAfter,
     );
   }
@@ -281,7 +288,7 @@ class QuoteDownloader {
       url,
       abortTrigger: abort.future,
     )..followRedirects = false;
-    const agent = 'FiveMore/0.10.2 (https://github.com/Terro216/five-more)';
+    const agent = 'FiveMore/0.11.0 (https://github.com/Terro216/five-more)';
     if (url.host == QuoteSource.wikiquote.host ||
         url.host == QuoteSource.englishWikiquote.host) {
       request.headers[browser ? 'Api-User-Agent' : 'User-Agent'] = agent;
@@ -291,10 +298,7 @@ class QuoteDownloader {
       final retryAfter = response.headers['retry-after'];
       if (response.statusCode == 429 ||
           response.statusCode == 503 && retryAfter != null) {
-        final seconds = int.tryParse(retryAfter ?? '');
-        throw _Throttled(
-          Duration(seconds: seconds != null ? max(60, seconds) : 3600),
-        );
+        throw _Throttled(_retryDelay(retryAfter, response.headers['date']));
       }
       if (response.statusCode != 200) {
         throw FormatException('HTTP ${response.statusCode}');
@@ -314,6 +318,25 @@ class QuoteDownloader {
     } finally {
       abort.complete();
     }
+  }
+
+  Duration _retryDelay(String? value, String? serverDate) {
+    if (value != null) {
+      final seconds = int.tryParse(value);
+      if (seconds != null && seconds > 0 && seconds <= 0x7fffffff) {
+        return Duration(seconds: seconds);
+      }
+      try {
+        final now = serverDate == null
+            ? DateTime.now()
+            : parseHttpDate(serverDate);
+        final delay = parseHttpDate(value).difference(now);
+        if (delay > Duration.zero) return delay;
+      } on FormatException {
+        // A missing or unreadable Retry-After uses the conservative fallback.
+      }
+    }
+    return const Duration(hours: 1);
   }
 }
 

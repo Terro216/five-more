@@ -33,6 +33,18 @@ class _BedtimeScreenState extends State<BedtimeScreen>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!TickerMode.valuesOf(context).enabled) {
+      if (_recording) unawaited(_stop());
+      if (_playing != null) {
+        _playing = null;
+        unawaited(_stopPlayback());
+      }
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused && _recording) unawaited(_stop());
   }
@@ -70,12 +82,17 @@ class _BedtimeScreenState extends State<BedtimeScreen>
         );
       }
     }
-    if (mounted) setState(() => _busy = false);
+    if (mounted) {
+      setState(() => _busy = false);
+      if (_recording && !TickerMode.valuesOf(context).enabled) {
+        unawaited(_stop());
+      }
+    }
   }
 
   Future<void> _start() => _run(() async {
     await NativeExtras.call<void>('startRecording');
-    if (!mounted) {
+    if (!mounted || !TickerMode.valuesOf(context).enabled) {
       await _saveOnClose();
       return;
     }

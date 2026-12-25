@@ -1,5 +1,16 @@
 {
   "@@locale": "en",
+  "chooseBothRatings": "Rate your sleep and how easy it was to wake up.",
+  "dismissedAfterTask": "Dismissed after completing a challenge",
+  "sleepEntryChanged": "This entry changed while you were editing it. Copy any text you want to keep, then reopen the entry to compare.",
+  "snoozeTotals": "Recorded snoozes · {count} · {minutes} min selected",
+  "@snoozeTotals": {"placeholders":{"count":{"type":"int"},"minutes":{"type":"int"}}},
+  "medianDismissal": "Median across occurrences · {minutes} min",
+  "@medianDismissal": {"placeholders":{"minutes":{"type":"String"}}},
+  "localDismissals": "Dismissals identified on this phone · {normal} without a challenge, {challenge} after a challenge",
+  "@localDismissals": {"placeholders":{"normal":{"type":"int"},"challenge":{"type":"int"}}},
+  "olderSleepReviews": "Find a dismissal by date",
+  "noWakeUpsOnDate": "No alarm dismissals saved on this phone for that date.",
   "waitForThisAlarmToFinishUpdating": "Wait for this alarm to finish updating.",
   "savedSettingsReadError": "Couldn’t read your saved settings. Restart the app. Your existing data is safe.",
   "systemAlarmCheckError": "Couldn’t check the system alarm. Refresh its status and try again.",
@@ -126,6 +137,13 @@
   "arcadeMorning": "Arcade morning",
   "pulse": "Pulse",
   "alarmSound": "Alarm sound",
+  "customAudio": "Custom audio",
+  "selectedAlarmSound": "Alarm sound, {name}",
+  "@selectedAlarmSound": {
+    "placeholders": {
+      "name": {"type": "String"}
+    }
+  },
   "listen": "Listen",
   "chooseAudioFile": "Choose audio file",
   "iosAudioLengthHint": "On iPhone, the first 29 seconds of the file are used.",
@@ -143,7 +161,7 @@
   "couldntChangeTheTime": "Couldn’t change the time",
   "sleepDiary": "Sleep diary",
   "howDidYouSleep": "How did you sleep?",
-  "sleepReviewSummary": "{date} · woke at {time}{details}",
+  "sleepReviewSummary": "{date} · dismissed at {time}{details}",
   "@sleepReviewSummary": {
     "placeholders": {
       "date": {
@@ -331,6 +349,12 @@
   "apply": "Apply",
   "quieter30S": "Quieter · 30 s",
   "goodMorning": "Good morning",
+  "alarmsWaiting": "{count, plural, =1{1 alarm waiting} other{{count} alarms waiting}}",
+  "@alarmsWaiting": {
+    "placeholders": {
+      "count": {"type": "int"}
+    }
+  },
   "wakeUpChallengeLabel": "Wake-up challenge",
   "dismiss": "Dismiss",
   "startChallenge": "Start challenge",
@@ -587,8 +611,8 @@
   "mix": "Mix",
   "solveAFewSumsToWakeUp": "Solve a few sums to wake up your mind",
   "rememberThePatternAndTapTheSame": "Remember the pattern and tap the same squares",
-  "chooseTheInkColorIgnoringTheWord": "Choose the ink color. Harder levels also ask you to read the word.",
-  "sequenceChallengeDescription": "Find the numbers and tap them in order",
+  "chooseTheInkColorIgnoringTheWord": "Pick the ink color or read the word. On Extreme, check whether to use the button label or its ink color.",
+  "sequenceChallengeDescription": "Tap the numbers in order. On Extreme, the rule changes with each board.",
   "mirrorChallengeDescription": "Read the mirrored phrase and type it normally",
   "readAndEnterTheLettersAndNumbers": "Read and enter the letters and numbers in the image",
   "qrChallengeDescription": "Walk to your saved QR code and scan it",
@@ -728,7 +752,8 @@
   "someSquaresDontMatchCompareYourAnswer": "Some squares don’t match. Compare your answer with the pattern.",
   "showAgain": "Show again",
   "whatWordIsWritten": "What word is written?",
-  "chooseByButtonLabel": "Use the button labels.",
+  "chooseByButtonLabel": "Match the word on the button.",
+  "chooseByButtonInk": "Match the text color on the button.",
   "whatColorIsTheText": "What color is the text?",
   "focusOnTheInkColor": "Focus on the ink color",
   "theWordIsTheInkIsChoose": "The word is {word}. The ink is {ink}.",
@@ -742,15 +767,19 @@
       }
     }
   },
-  "tapInOrder": "Tap in order",
-  "from1ToFindTheNextNumber": "From 1 to {count}. Find the next number.",
-  "@from1ToFindTheNextNumber": {
+  "sequenceUp": "Count up from 1 to {count}",
+  "@sequenceUp": {
     "placeholders": {
-      "count": {
-        "type": "Object"
-      }
+      "count": {"type": "int"}
     }
   },
+  "sequenceDown": "Count down from {count} to 1",
+  "@sequenceDown": {
+    "placeholders": {
+      "count": {"type": "int"}
+    }
+  },
+  "sequenceOddFirst": "Odd numbers first, then even",
   "allNumbersFound": "All numbers found",
   "next": "Next: {number}",
   "@next": {
@@ -794,22 +823,56 @@
   "countryGuinea": "Guinea",
   "countryMali": "Mali",
   "countryYemen": "Yemen",
-  "flagQuestion": "Which country does this flag belong to?",
-  "flagDescription": "Flag with {direction} stripes. Visual challenge.",
-  "@flagDescription": {
-    "placeholders": {
-      "direction": {
-        "type": "Object"
-      }
-    }
-  },
-  "vertical": "vertical",
-  "horizontal": "horizontal",
+  "flagQuestion": "Which country?",
+  "flagFrance": "Blue, white and red stripes from left to right.",
+  "flagItaly": "Green, white and red stripes from left to right.",
+  "flagGermany": "Black, red and gold stripes from top to bottom.",
+  "flagNetherlands": "Red at the top, white in the middle and dark blue at the bottom.",
+  "flagRussia": "White, blue and red stripes from top to bottom.",
+  "flagUkraine": "Blue on top and yellow below.",
+  "flagPoland": "White on top and red below.",
+  "flagIndonesia": "Red on top and white below.",
+  "flagJapan": "A red circle in the center of a white field.",
+  "flagBangladesh": "A red circle slightly left of center on a dark green field.",
+  "flagBelgium": "Black, yellow and red stripes from left to right.",
+  "flagIreland": "Green on the left, white in the middle and orange on the right.",
+  "flagIvoryCoast": "Orange on the left, white in the middle and green on the right.",
+  "flagRomania": "Blue, yellow and red stripes from left to right.",
+  "flagHungary": "Red, white and green stripes from top to bottom.",
+  "flagBulgaria": "White, green and red stripes from top to bottom.",
+  "flagAustria": "A horizontal white stripe with red above and below.",
+  "flagLithuania": "Yellow, green and red stripes from top to bottom.",
+  "flagEstonia": "Blue, black and white stripes from top to bottom.",
+  "flagLuxembourg": "Red at the top, white in the middle and sky blue at the bottom.",
+  "flagNigeria": "A vertical white stripe with green on either side.",
+  "flagGuinea": "Red, yellow and green stripes from left to right.",
+  "flagMali": "Green, yellow and red stripes from left to right.",
+  "flagYemen": "Red, white and black stripes from top to bottom.",
+  "continuePractice": "Continue",
   "countryName": "Country name",
   "couldntReadQuoteSettingsReopenThisScreen": "Couldn’t read quote settings. Reopen this screen.",
   "couldntSaveTheSettingTryAgain": "Couldn’t save the setting. Try again.",
   "quoteDownloadStopped": "Download stopped. Your saved quotes are still available.",
-  "youCanDownloadMoreQuotesLater": "You can download more quotes later.",
+  "quoteSourceLimited": "{source} limited downloads. Try again in {time}.",
+  "@quoteSourceLimited": {
+    "placeholders": {
+      "source": {"type": "String"},
+      "time": {"type": "String"}
+    }
+  },
+  "quoteSourcePause": "Next download from {source} in {time}.",
+  "@quoteSourcePause": {
+    "placeholders": {
+      "source": {"type": "String"},
+      "time": {"type": "String"}
+    }
+  },
+  "quoteConnectionFailed": "Couldn’t reach {sources}. Check your connection and try again.",
+  "@quoteConnectionFailed": {
+    "placeholders": {
+      "sources": {"type": "String"}
+    }
+  },
   "quotesAdded": "Quotes added: {count}.",
   "@quotesAdded": {
     "placeholders": {
@@ -818,13 +881,10 @@
       }
     }
   },
-  "noNewQuotesYet": "No new quotes yet.",
-  "quoteDownloadIncomplete": "{added}Couldn’t finish downloading from {sources}. Try again later.",
+  "noNewQuotesYet": "No new quotes matched this time.",
+  "quoteDownloadIncomplete": "Couldn’t finish downloading from {sources}.",
   "@quoteDownloadIncomplete": {
     "placeholders": {
-      "added": {
-        "type": "Object"
-      },
       "sources": {
         "type": "Object"
       }
@@ -906,6 +966,32 @@
   "tiltCalibrationHint": "Hold your phone comfortably and tap the button to set the neutral position.",
   "historyRefreshError": "Couldn’t refresh history. Your saved data is available.",
   "olderEventsHaventLoadedYetTryAgain": "Older events haven’t loaded yet. Try again.",
+  "fromDismissal": "{time} · based on alarm dismissal",
+  "@fromDismissal": {"placeholders":{"time":{"type":"String"}}},
+  "historyDates": "Dates use the phone’s time zone. Snoozes count on the day selected and outcomes on the day the alarm ended.",
+  "archiveCoverage": "Events this period · {local} on this phone, {remote} in the summary.",
+  "@archiveCoverage": {"placeholders":{"local":{"type":"int"},"remote":{"type":"int"}}},
+  "partialArchive": "This phone may have only part of the archive. Missing records do not rule out an alarm.",
+  "olderSummary": "The server uses an earlier calculation. Showing local data.",
+  "missingTimeZone": "The UTC offset changed during this period. Showing local calculations because the time zone name is unavailable.",
+  "unfinishedEvents": "No recorded ending this period · {count}",
+  "@unfinishedEvents": {"placeholders":{"count":{"type":"int"}}},
+  "unlinkedEvents": "Events excluded because they could not be linked to an alarm · {count}",
+  "@unlinkedEvents": {"placeholders":{"count":{"type":"int"}}},
+  "incompleteSnoozes": "Counters and recorded events disagree. Total minutes are unknown.",
+  "platformOutcomes": "On iOS, a system stop in challenge mode counts as an emergency dismissal.",
+  "dismissalCoverage": "Intervals available for {samples} of {total}. Dismissal does not confirm waking.",
+  "iosTiming": "iOS may record the start late.",
+  "@dismissalCoverage": {"placeholders":{"samples":{"type":"int"},"total":{"type":"int"}}},
+  "daySamples": "{date} · intervals · {count}",
+  "@daySamples": {"placeholders":{"date":{"type":"String"},"count":{"type":"int"}}},
+  "outOfFive": "out of 5",
+  "syncedSleep": "Charts below · synced sleep entries",
+  "cachedSleep": "Charts below · cached sleep summary from the server",
+  "sleepEndSources": "End of sleep from dismissal · {alarm}, entered manually · {manual}.",
+  "@sleepEndSources": {"placeholders":{"alarm":{"type":"int"},"manual":{"type":"int"}}},
+  "noSnoozeRecords": "no snoozes recorded",
+  "zeroSnoozes": "No snoozes recorded.",
   "yourMornings": "Your mornings",
   "refreshHistory": "Refresh history",
   "allTime": "All time",
@@ -918,11 +1004,11 @@
     }
   },
   "dateRange": "Date range…",
-  "historySavedOnThisPhone": "History saved on this phone",
+  "historySavedOnThisPhone": "Events saved on this phone",
   "savedSummaryFromTheServerRefreshUnavailable": "Saved summary from the server · refresh unavailable",
-  "syncedChartScope": "Charts include all synced data for this period",
-  "noMorningEventsYet": "No morning events yet.",
-  "inTheSelectedPeriod": "{count} in the selected period",
+  "syncedChartScope": "Alarms · synced events. Recent local changes may be missing.",
+  "noMorningEventsYet": "No alarm occurrences recorded this period.",
+  "inTheSelectedPeriod": "Recorded snoozes · {count}",
   "@inTheSelectedPeriod": {
     "placeholders": {
       "count": {
@@ -931,7 +1017,7 @@
     }
   },
   "snoozes": "snoozes",
-  "daysPerBar": "{count, plural, one{Each bar represents {count} day} other{Each bar represents {count} days}}",
+  "daysPerBar": "Up to {count} days per bar · tap for dates",
   "@daysPerBar": {
     "placeholders": {
       "count": {
@@ -940,32 +1026,17 @@
     }
   },
   "howAlarmsEnded": "How alarms ended",
-  "byWakeUp": "By wake-up",
+  "byWakeUp": "One outcome per occurrence, including repeat rings after snoozing",
   "timeToDismiss": "Time to dismiss",
   "minutesStandardDismissal": "Minutes · standard dismissal",
-  "dailyAverageStandardDismissal": "Daily average · standard dismissal",
-  "noDismissalTimeSamples": "No alarms with both a ring and a standard dismissal yet.",
+  "dailyAverageStandardDismissal": "Daily mean from the first recorded ring, including snoozes. Standard dismissals only.",
+  "noDismissalTimeSamples": "No known initial ring paired with a later standard dismissal.",
   "sleepAndWellBeing": "Sleep and well-being",
-  "estimatedSleepAndYourRatings": "Estimated sleep and your ratings",
+  "estimatedSleepAndYourRatings": "Duration is estimated from your diary. Alarm entries use dismissal as the end of sleep unless you edit the time.",
   "noSleepRatingsYet": "No sleep ratings yet.",
   "hrEstimatedSleep": "hr · estimated sleep",
-  "averageRatingOutOf5": "average rating out of 5",
-  "sleepRatingInsight": "Your highest ratings followed about {hours} hr of sleep: {rating} out of 5 across {samples} observations. This is based on your own ratings.",
-  "@sleepRatingInsight": {
-    "placeholders": {
-      "hours": {
-        "type": "Object"
-      },
-      "rating": {
-        "type": "Object"
-      },
-      "samples": {
-        "type": "Object"
-      }
-    }
-  },
   "events": "Events",
-  "loadedForThisPeriod": "{count} loaded for this period",
+  "loadedForThisPeriod": "Loaded on this phone for the period · {count}",
   "@loadedForThisPeriod": {
     "placeholders": {
       "count": {
@@ -979,7 +1050,7 @@
   "myGoal": "My goal",
   "optionalOnlyOnThisPhone": "Optional · only on this phone",
   "editPersonalGoal": "Edit personal goal",
-  "ratingCoverage": "Sleep ratings on this phone: {ratings}. Times edited manually: {edited}. Dates without a rating: {missing}. Missing ratings are excluded from averages.",
+  "ratingCoverage": "On this phone · {ratings} sleep entries, {edited} with manually entered times. Days without entries · {missing}.",
   "@ratingCoverage": {
     "placeholders": {
       "ratings": {
@@ -1185,7 +1256,17 @@
       }
     }
   },
-  "sleepDiaryEmpty": "Sleep entries will appear here after you dismiss an alarm.",
+  "sleepDiaryEmpty": "No entries yet. You can log a night’s sleep or a nap here.",
+  "sleepWithoutAlarm": "Sleep without an alarm",
+  "wakeDate": "Wake-up date",
+  "wokeOn": "Woke up on {date}",
+  "@wokeOn": {
+    "placeholders": {
+      "date": {"type": "String"}
+    }
+  },
+  "chooseSleepTime": "Enter the time you fell asleep.",
+  "futureWakeTime": "Wake-up time is in the future. Check the date and time.",
   "sleepRatingsSummary": "Sleep {sleep}/5 · waking up {wake}/5{note}",
   "@sleepRatingsSummary": {
     "placeholders": {
@@ -1209,7 +1290,28 @@
   "iveSavedMyKey": "I’ve saved my key",
   "syncIsAvailableInTheMobileApp": "Sync is available in the mobile app.",
   "takeYourHistoryWithYou": "Take your history with you",
-  "historySyncPrivacy": "Sync your alarm history and sleep ratings to access them on another phone. The server can read this data. Your alarms work without an account.",
+  "syncRecoveryNeedsUpdate": "The server needs an update for safe recovery. Your previous key is still valid.",
+  "syncRecoveryPending": "Recovery was interrupted. Finish it on this phone to save your new key.",
+  "syncResumeRecovery": "Resume recovery",
+  "syncSaveBeforeLogout": "Save your recovery key before signing out. It may be your only way back into this account.",
+  "syncRecoveryExpired": "The confirmation expired. Start recovery again with your current key.",
+  "syncRecoverySessionExpired": "The key has already been replaced. Save the new key, then sign in with a passkey or recover access with your new key.",
+  "syncArchiveNeedsUpdate": "The archive changed. Update the app and server to reconcile your history.",
+  "syncAudioIncomplete": "Some recordings could not be uploaded. Check their status under Voice recordings.",
+  "syncAudioStatus": "Voice recordings",
+  "syncAudioUploaded": "On the server",
+  "syncAudioPending": "Waiting to upload",
+  "syncAudioDeleting": "Waiting for deletion from the server",
+  "syncAudioUnavailable": "File unavailable or over 20 MB",
+  "syncConflictChanged": "The entry changed again. Refresh and choose a version again.",
+  "syncKeepPhone": "Keep phone version",
+  "syncKeepServer": "Use server version",
+  "syncDeleted": "Deleted",
+  "syncNoComment": "No note",
+  "syncDetach": "Unlink history from this account",
+  "syncDetachDetails": "History and recordings on this phone will stay here and won’t sync again, even if you sign back in. The server will stay unchanged. A new account will only sync new entries.",
+  "syncKeepOffline": "Unlink and keep on this phone",
+  "historySyncPrivacy": "The server can read your alarm history, ratings, sleep and wake times. Notes and voice recordings are separate choices. Alarms work without an account.",
   "serverAddress": "Server address",
   "passkeyRegistrationError": "Couldn’t finish registering your passkey. Try again.",
   "enableWithPasskey": "Enable with passkey",
@@ -1220,9 +1322,9 @@
   "accountRecoveryError": "Couldn’t recover access. Check your recovery key and try again.",
   "recover": "Recover",
   "saveRecoveryKey": "Save recovery key",
-  "journalSyncScope": "Sync existing and future sleep notes, skipped ratings and sleep timing details across devices. The server can read them.",
+  "journalSyncScope": "Sync past and future notes, skipped ratings, original estimates and time zones. The server can read these details.",
   "journalServerUpdate": "History synced. The server needs an update to sync the sleep diary.",
-  "historyAndSleepRatings": "History and sleep ratings",
+  "historyAndSleepRatings": "History, ratings and sleep times",
   "sendChangesWhileTheAppIsOpen": "Send changes while the app is open",
   "uploadVoiceRecordings": "Upload voice recordings",
   "theServerCanReadTheseRecordingsAvailable": "The server can read these recordings. Available only for this account.",
@@ -1254,7 +1356,7 @@
   "signOut": "Sign out",
   "signOutOnThisPhoneLabel": "Sign out on this phone",
   "deleteAccount": "Delete account?",
-  "deleteAccountConfirmation": "This removes your account, history and audio from active server storage. Local recordings and alarms stay on this phone.",
+  "deleteAccountConfirmation": "This removes your account, history and audio from active server storage. Alarms and local history stay here. Existing entries won’t sync again.",
   "deleteAccountAndServerHistory": "Delete account and server history",
   "alarmFor": "Alarm for {time}",
   "@alarmFor": {
@@ -1375,5 +1477,66 @@
   "languageSaveError": "Couldn’t change the app language. Try again.",
   "englishQuoteSource": "English quotes from Wikiquote",
   "twelveHourDial": "12-hour dial",
-  "soundUnavailable": "This alarm sound is unavailable. Choose it again."
+  "soundUnavailable": "This alarm sound is unavailable. Choose it again.",
+  "nfcUnsupported": "This phone doesn’t support NFC.",
+  "nfcDisabled": "Turn on NFC and try again.",
+  "scheduleUnconfirmed": "Alarm not scheduled. Check permissions and turn it on again.",
+  "alarmStateSavePending": "The system saved the change. The local copy is still pending.",
+  "alarmAudioError": "Alarm playback failed. Check your sound and test again.",
+  "alarmHistoryPending": "Couldn’t save the alarm history. Check free space.",
+  "nfcTag": "NFC tag",
+  "nfcDescription": "Tap your phone against a tag you put away from your bed.",
+  "nfcRegister": "Pair an NFC tag",
+  "nfcChange": "Replace NFC tag",
+  "nfcForget": "Forget tag",
+  "nfcExplain": "Use an NFC sticker with a fixed ID. Scan it twice, then leave it where you’ll need to get up. Only a fingerprint of the ID stays on this phone.",
+  "nfcRescan": "Move the phone away, then tap the same tag again.",
+  "nfcMismatched": "The IDs don’t match. Use the same tag with a fixed ID and start over.",
+  "nfcInvalid": "This tag has no usable ID. Try another tag.",
+  "nfcNeeded": "Pair a tag before using this challenge.",
+  "nfcTap": "Unlock your phone and tap it against your NFC tag.",
+  "nfcRead": "Scan tag",
+  "nfcRetry": "Try scanning again",
+  "nfcReady": "Ready to scan",
+  "nfcReadFailed": "Couldn’t read this tag. Check NFC and try again.",
+  "nfcWrong": "Wrong tag. Try your paired tag.",
+  "nfcSettings": "NFC settings",
+  "qrOneOnly": "Keep just one QR code in view.",
+  "qrForget": "Forget QR code",
+  "fixedDifficulty": "One scan per step at every difficulty.",
+  "settingsTitle": "Settings",
+  "themeSetting": "Theme",
+  "exportData": "Export data",
+  "appearanceGroup": "Appearance",
+  "alarmGroup": "Alarms and challenges",
+  "dataGroup": "My data",
+  "systemThemeOption": "System theme",
+  "snoozeLengthChoice": "Change snooze duration",
+  "discardTitle": "Leave without saving?",
+  "discardChanges": "Discard changes",
+  "continueEditing": "Keep editing",
+  "previewTimeOnly": "Time in preview",
+  "napAgain": "Set a new nap duration before turning this on.",
+  "forceNextLevel": "Harder after snoozing",
+  "tagFixed": "The number of scans stays the same after a snooze.",
+  "flipSign": "Change sign",
+  "appDataWarning": "Choose a private location. The ZIP file is unencrypted. Anyone who can open it can read the selected data.",
+  "archiveInfo": "Includes all records on this phone as CSV and JSON. Passkeys, recovery keys, QR codes and NFC identifiers are excluded.",
+  "archiveSettings": "Alarms and preferences",
+  "archiveSettingsHint": "Includes names, times and challenges. Photo and ringtone files are excluded.",
+  "archiveDiary": "Diary notes and skipped ratings",
+  "archiveAudio": "Local voice recordings",
+  "archiveAudioHint": "Only files saved on this phone. No audio is downloaded.",
+  "archiveCloud": "Include older events from the server",
+  "archiveCloudHint": "Loads the full alarm history for your current account.",
+  "archiveSave": "Save ZIP…",
+  "archiveDone": "Archive saved",
+  "archiveFailed": "Export failed. Remove any incomplete ZIP and check storage and your connection.",
+  "archiveBusy": "Preparing archive…",
+  "archiveStopped": "Export stopped. After the alarm, remove any incomplete ZIP and try again.",
+  "archiveNoAudio": "Some voice recordings are only available on the server. They weren’t added to the archive.",
+  "archiveOutput": "This ZIP is for reading and analysis. You can’t import it into the app yet.",
+  "leaveOff": "Keep off",
+  "scheduleRecoveryNotice": "The alarm can return when access is restored.",
+  "nextLevelShort": "After snooze"
 }

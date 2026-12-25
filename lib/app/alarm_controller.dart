@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -34,6 +33,46 @@ class AlarmController extends ChangeNotifier {
   List<Alarm> get alarms => List.unmodifiable(_alarms);
   List<AlarmEvent> get events => List.unmodifiable(_events.reversed);
   AlarmDeviceStatus device = const AlarmDeviceStatus();
+  Set<String>? _registered;
+  bool get _native => device.supported || device.unavailable;
+
+  Future<void> _readStatus() async {
+    try {
+      device = await gateway.status();
+    } catch (_) {
+      device = AlarmDeviceStatus(
+        platform: device.platform,
+        error: appStrings.systemAlarmUnavailable,
+      );
+    }
+    _registered = device.scheduledIds?.toSet();
+    if (device.unavailable) {
+      error = device.error;
+    } else if (error == appStrings.systemAlarmUnavailable) {
+      error = null;
+    }
+  }
+
+  // Keep the user's choice for recovery. Show a two-state switch driven by
+  // registration, never by a locally extrapolated future occurrence.
+  bool isScheduled(Alarm alarm) {
+    if (!alarm.enabled) return false;
+    if (ringing?.alarm.id == alarm.id) return true;
+    return device.supported &&
+        device.exactAlarms &&
+        (_registered?.contains(alarm.id) ?? true);
+  }
+
+  String? scheduleError(Alarm alarm) {
+    if (!alarm.enabled || isScheduled(alarm)) return null;
+    if (device.unavailable) return device.error;
+    if (!device.supported) return null;
+    if (!device.exactAlarms) {
+      return appStrings.allowExactAlarmsInYourPhoneSettings;
+    }
+    return appStrings.scheduleUnconfirmed;
+  }
+
   RingingAlarm? ringing;
   List<RingingAlarm> snoozedAlarms = [];
   RingingAlarm? activeOccurrence(String id) => ringing?.alarm.id == id
@@ -71,7 +110,17 @@ class AlarmController extends ChangeNotifier {
   Future<void> _queue = Future.value();
   Timer? _timer;
 
-  Future<void> initialize({bool startPolling = true}) async {
+  Future<void> initialize({bool startPolling = true}) => _enqueue(() async {
+    await _readStatus();
+    // Let the alarm UI appear before loading SQLite history or the diary.
+    if (_native) {
+      try {
+        ringing = await gateway.getRingingAlarm();
+        if (ringing != null) _notify();
+      } catch (_) {
+        error ??= appStrings.systemAlarmCheckError;
+      }
+    }
     try {
       final snapshot = await storage.load();
       _alarms = [...snapshot.alarms];
@@ -83,9 +132,8 @@ class AlarmController extends ChangeNotifier {
       error = appStrings.savedSettingsReadError;
     }
     try {
-      device = await gateway.status();
       await _recoverNativeCheck();
-      if (device.supported) {
+      if (_native) {
         await _refreshNative();
         if (storageHealthy) await _mergeNativeConfigs();
       }
@@ -94,12 +142,15 @@ class AlarmController extends ChangeNotifier {
     }
     loading = false;
     _notify();
-    if (startPolling) {
+    if (startPolling && !_disposed && _foreground) {
+      _timer?.cancel();
       _timer = Timer.periodic(const Duration(seconds: 1), (_) => poll());
     }
-  }
+  });
 
+  bool _foreground = true;
   void setForeground(bool foreground) {
+    _foreground = foreground;
     _timer?.cancel();
     _timer = null;
     if (!foreground) {
@@ -107,7 +158,7 @@ class AlarmController extends ChangeNotifier {
       _notify();
     }
     if (foreground && !_disposed) {
-      unawaited(refreshStatus());
+      // FiveMoreApp already refreshes once before resuming network work.
       _timer = Timer.periodic(const Duration(seconds: 1), (_) => poll());
     }
   }
@@ -154,9 +205,26 @@ class AlarmController extends ChangeNotifier {
     }
   }, mutation: true);
 
-  Future<void> _persist() => storage.save(
-    AlarmSnapshot(alarms: _alarms, events: _events, deviceCheck: deviceCheck),
-  );
+  bool _savePending = false;
+  Future<void> _persist() async {
+    await storage.save(
+      AlarmSnapshot(alarms: _alarms, events: _events, deviceCheck: deviceCheck),
+    );
+    if (_savePending && error == appStrings.alarmStateSavePending) error = null;
+    _savePending = false;
+  }
+
+  // A local write failure must not turn a successful native operation into
+  // a request to repeat that operation. Retry only the local snapshot.
+  Future<void> _saveAfterMutation() async {
+    try {
+      await _persist();
+    } catch (_) {
+      if (!device.supported) rethrow;
+      _savePending = true;
+      error = appStrings.alarmStateSavePending;
+    }
+  }
 
   Future<void> _recoverNativeCheck() async {
     final native = device.activeTest;
@@ -186,6 +254,8 @@ class AlarmController extends ChangeNotifier {
     bool allowPreviewDraft = true,
     bool? enabledOverride,
   }) => _mutate(() async {
+    if (device.unavailable) return AlarmResult(ok: false, error: device.error);
+    final savedAt = now;
     if (enabledOverride != null) {
       final current = alarmById(alarm.id);
       if (current == null) {
@@ -195,9 +265,31 @@ class AlarmController extends ChangeNotifier {
         );
       }
       alarm = current.copyWith(enabled: enabledOverride);
+      final deadline = current.oneShotAt;
+      if (enabledOverride && deadline != null && !deadline.isAfter(savedAt)) {
+        final origin = current.armedAt;
+        // The editor and the controller can record the start a few ms apart.
+        final minutes = origin == null
+            ? 0
+            : (deadline.difference(origin).inMilliseconds /
+                      Duration.millisecondsPerMinute)
+                  .round();
+        if (minutes < 1 || minutes > 1440) {
+          return AlarmResult(
+            ok: false,
+            error: appStrings.checkTheTimeRepeatDaysAndSnooze,
+          );
+        }
+        final next = savedAt.add(Duration(minutes: minutes));
+        alarm = alarm.copyWith(
+          hour: next.hour,
+          minute: next.minute,
+          oneShotAt: next,
+        );
+      }
     }
     alarm = alarm.copyWith(configurationId: newAlarmId());
-    if (alarm.enabled) alarm = alarm.copyWith(armedAt: now);
+    if (alarm.enabled) alarm = alarm.copyWith(armedAt: savedAt);
     Alarm saved;
     if (!device.supported) {
       if (!allowPreviewDraft) {
@@ -209,11 +301,23 @@ class AlarmController extends ChangeNotifier {
       saved = alarm.copyWith(enabled: false, clearNextAt: true);
     } else {
       final result = await gateway.schedule(alarm);
-      if (!result.ok) return result;
+      if (!result.ok || (alarm.enabled && result.nextAt == null)) {
+        // The native rollback itself may have failed. Recheck registration
+        // before continuing to display the former time.
+        await _readStatus();
+        return result.ok
+            ? AlarmResult(ok: false, error: appStrings.scheduleUnconfirmed)
+            : result;
+      }
       saved = alarm.copyWith(
         nextAt: result.nextAt,
         clearNextAt: !alarm.enabled || result.nextAt == null,
       );
+      if (saved.enabled) {
+        _registered?.add(saved.id);
+      } else {
+        _registered?.remove(saved.id);
+      }
     }
     final index = _alarms.indexWhere((item) => item.id == saved.id);
     if (index < 0) {
@@ -234,7 +338,7 @@ class AlarmController extends ChangeNotifier {
         ),
       );
     }
-    await _persist();
+    await _saveAfterMutation();
     return AlarmResult(ok: true, alarm: saved, nextAt: saved.nextAt);
   });
 
@@ -246,12 +350,16 @@ class AlarmController extends ChangeNotifier {
   Future<AlarmResult> deleteAlarm(String id) => _forAlarm(
     id,
     () => _mutate(() async {
+      if (device.unavailable) {
+        return AlarmResult(ok: false, error: device.error);
+      }
       if (device.supported) {
-        final result = await gateway.cancel(id);
+        final result = await gateway.cancel(id, remove: true);
         if (!result.ok) return result;
+        _registered?.remove(id);
       }
       _alarms.removeWhere((alarm) => alarm.id == id);
-      await _persist();
+      await _saveAfterMutation();
       return const AlarmResult(ok: true);
     }),
   );
@@ -278,17 +386,20 @@ class AlarmController extends ChangeNotifier {
   Future<AlarmResult> snooze({
     String? alarmId,
     String? occurrenceId,
+    int? generation,
     int? minutes,
   }) {
     // Capture the originating screen before queueing: a native timeout may
     // expose another overlapping alarm while this action is waiting its turn.
     final expectedAlarmId = alarmId ?? ringing?.alarm.id;
     final expectedOccurrenceId = occurrenceId ?? ringing?.occurrenceId;
+    final expectedGeneration = generation ?? ringing?.snoozesUsed;
     return _mutate(() async {
       final active = ringing;
       if (active == null ||
           active.alarm.id != expectedAlarmId ||
-          active.occurrenceId != expectedOccurrenceId) {
+          active.occurrenceId != expectedOccurrenceId ||
+          active.snoozesUsed != expectedGeneration) {
         return AlarmResult(ok: false, error: appStrings.alarmEndedCheckCurrent);
       }
       if (active.minutesRemaining <= 0) {
@@ -303,11 +414,18 @@ class AlarmController extends ChangeNotifier {
       }
       final result = await gateway.snooze(
         active.alarm.id,
+        occurrenceId: active.occurrenceId,
+        generation: active.snoozesUsed,
         minutes: minutes ?? active.defaultSnoozeMinutes,
       );
       if (result.ok) {
         ringing = null;
-        await _refreshNative();
+        try {
+          await _refreshNative();
+        } catch (_) {
+          nativeStateKnown = false;
+          error = appStrings.systemAlarmStatusError;
+        }
       }
       return result;
     }, requiresStorage: false);
@@ -351,7 +469,7 @@ class AlarmController extends ChangeNotifier {
         }
         try {
           await _refreshNative();
-          device = await gateway.status();
+          await _readStatus();
           if (storageHealthy) await _mergeNativeConfigs();
         } catch (_) {
           error = appStrings.dismissedRefreshPending;
@@ -387,7 +505,7 @@ class AlarmController extends ChangeNotifier {
         error: appStrings.finishOrCancelTheCurrentAlarmTest,
       );
     }
-    device = await gateway.status();
+    await _readStatus();
     await _recoverNativeCheck();
     if (deviceCheck?.pending == true) {
       return AlarmResult(ok: false, error: appStrings.testAlarmAlreadyPending);
@@ -540,10 +658,10 @@ class AlarmController extends ChangeNotifier {
   Future<void> requestPermissions({String? target}) => _enqueue(() async {
     try {
       await gateway.requestPermissions(target: target);
-      device = await gateway.status();
+      await _readStatus();
       await _recoverNativeCheck();
       if (storageHealthy) await _mergeNativeConfigs();
-      error = null;
+      error = device.unavailable ? device.error : null;
     } catch (_) {
       error = appStrings.openPermissionsError;
     }
@@ -558,7 +676,7 @@ class AlarmController extends ChangeNotifier {
       );
     }
     final result = await gateway.restoreAlarms();
-    device = await gateway.status();
+    await _readStatus();
     if (storageHealthy) await _mergeNativeConfigs();
     if (result.ok &&
         (!device.supported ||
@@ -577,9 +695,9 @@ class AlarmController extends ChangeNotifier {
 
   Future<void> refreshStatus() => _enqueue(() async {
     try {
-      device = await gateway.status();
+      await _readStatus();
       await _recoverNativeCheck();
-      if (device.supported) {
+      if (_native) {
         await _refreshNative();
         if (storageHealthy) await _mergeNativeConfigs();
       }
@@ -590,15 +708,36 @@ class AlarmController extends ChangeNotifier {
   });
 
   Future<void> poll() async {
-    if (_disposed || loading || _pollPending || !device.supported) return;
+    if (_disposed || loading || _pollPending || !_native) return;
     _pollPending = true;
     try {
       await _enqueue(() async {
-        final before = _visibleState();
-        await _refreshNative();
-        if (before != _visibleState()) _notify();
+        final before = _ringState();
+        final previousSnoozes = snoozedAlarms.map(_snoozeState).toList();
+        final previousError = error;
+        final wasUnavailable = device.unavailable;
+        if (wasUnavailable) await _readStatus();
+        final hadEvents = await _refreshNative();
+        if (wasUnavailable && device.supported && storageHealthy) {
+          await _recoverNativeCheck();
+          await _mergeNativeConfigs();
+        }
+        if (_savePending && storageHealthy && !hadEvents) {
+          await _saveAfterMutation();
+        }
+        if (hadEvents ||
+            wasUnavailable != device.unavailable ||
+            previousError != error ||
+            before != _ringState() ||
+            !listEquals(
+              previousSnoozes,
+              snoozedAlarms.map(_snoozeState).toList(),
+            )) {
+          _notify();
+        }
       });
     } catch (_) {
+      nativeStateKnown = false;
       error = appStrings.systemAlarmUnavailable;
       _notify();
     } finally {
@@ -606,39 +745,32 @@ class AlarmController extends ChangeNotifier {
     }
   }
 
-  String _visibleState() => jsonEncode({
-    'alarms': _alarms.map((a) => a.toJson()).toList(),
-    'events': _events.map((e) => e.eventId).toList(),
-    'ring': ringing == null
-        ? null
-        : [
-            ringing!.occurrenceId,
-            ringing!.snoozesUsed,
-            ringing!.quietUsed,
-            ringing!.quietRemainingSeconds,
-            ringing!.alarm.toJson(),
-          ],
-    'known': nativeStateKnown,
-    'snoozed': snoozedAlarms
-        .map(
-          (a) => [
-            a.alarm.id,
-            a.occurrenceId,
-            a.snoozesUsed,
-            a.snoozedUntil?.millisecondsSinceEpoch,
-          ],
-        )
-        .toList(),
-    'error': error,
-  });
+  // Compare only the mutable fields of a live occurrence. Its configuration
+  // is locked until dismissal. Idle polls never serialize the archive.
+  Record _ringState() => (
+    nativeStateKnown,
+    ringing?.occurrenceId,
+    ringing?.snoozesUsed,
+    ringing?.quietUsed,
+    ringing?.quietRemainingSeconds,
+    ringing?.waitingAlarms,
+  );
 
-  Future<void> _refreshNative() async {
-    // Alarm controls must remain usable even if local history cannot be read or
-    // written. Native scheduling/audio are independent of this UI storage.
+  Record _snoozeState(RingingAlarm value) => (
+    value.alarm.id,
+    value.occurrenceId,
+    value.snoozesUsed,
+    value.snoozedUntil,
+  );
+
+  Future<bool> _refreshNative() async {
+    // A verified ring must suspend optional work before reading the archive.
+    final previous = _ringState();
     ringing = await gateway.getRingingAlarm();
+    if (ringing != null && previous != _ringState()) _notify();
     snoozedAlarms = await gateway.getSnoozedAlarms();
-    nativeStateKnown = true;
-    if (!storageHealthy) return;
+    nativeStateKnown = _foreground;
+    if (!storageHealthy) return false;
     // Native keeps pending entries until local storage succeeds. Replays after
     // process death or a failed acknowledgement are deduplicated by event ID.
     final incoming = await gateway.drainEvents();
@@ -646,7 +778,17 @@ class AlarmController extends ChangeNotifier {
       final known = _events.map((event) => event.eventId).toSet();
       for (final event in incoming) {
         if (event.alarmId.startsWith('preview:')) continue;
-        if (!known.add(event.eventId)) continue;
+        if (!known.add(event.eventId)) {
+          // A synced copy can precede its local native replay. Preserve the
+          // local-only outcome without applying the state transition twice.
+          if (event.exitKind != null) {
+            final index = _events.indexWhere((e) => e.eventId == event.eventId);
+            if (index >= 0 && _events[index].exitKind == null) {
+              _events[index] = event;
+            }
+          }
+          continue;
+        }
         _events.add(event);
         final index = _alarms.indexWhere((alarm) => alarm.id == event.alarmId);
         if (index < 0) continue;
@@ -662,14 +804,19 @@ class AlarmController extends ChangeNotifier {
           'timed_out',
           'cancelled',
         ].contains(event.type);
-        if (finished && alarm.weekdays.isEmpty) {
+        if (event.type == 'schedule_failed') {
+          _registered?.remove(alarm.id);
+          error = appStrings.scheduleUnconfirmed;
+        } else if (finished && alarm.weekdays.isEmpty) {
           _alarms[index] = alarm.copyWith(enabled: false, clearNextAt: true);
         } else if (event.nextAt != null) {
           _alarms[index] = alarm.copyWith(nextAt: event.nextAt);
         } else if (finished ||
             event.type == 'fired' ||
             event.type == 'ringing') {
-          if (alarm.weekdays.isNotEmpty) {
+          if (_registered != null) {
+            _registered?.remove(alarm.id);
+          } else if (alarm.weekdays.isNotEmpty) {
             _alarms[index] = alarm.copyWith(
               nextAt: alarm.nextOccurrence(event.at),
             );
@@ -710,13 +857,14 @@ class AlarmController extends ChangeNotifier {
         await gateway.ackEvents(
           incoming.map((event) => event.eventId).toList(),
         );
-        device = await gateway.status();
+        await _readStatus();
         await _mergeNativeConfigs();
         await _refreshSleepEvents();
       } catch (_) {
         error = appStrings.historySavePending;
       }
     }
+    return incoming.isNotEmpty;
   }
 
   Future<void> _mergeNativeConfigs() async {
@@ -741,16 +889,24 @@ class AlarmController extends ChangeNotifier {
   }
 
   Alarm? nextAlarm(DateTime now) {
-    final upcoming = _alarms.where((alarm) => alarm.enabled).toList();
-    if (upcoming.isEmpty) return null;
-    upcoming.sort((a, b) => nextTime(a, now).compareTo(nextTime(b, now)));
-    return upcoming.first;
+    Alarm? nearest;
+    DateTime? earliest;
+    for (final alarm in _alarms) {
+      if (!isScheduled(alarm) || ringing?.alarm.id == alarm.id) continue;
+      final date = nextTime(alarm, now);
+      if (!date.isAfter(now)) continue;
+      if (earliest == null || date.isBefore(earliest)) {
+        nearest = alarm;
+        earliest = date;
+      }
+    }
+    return nearest;
   }
 
   DateTime nextTime(Alarm alarm, DateTime now) =>
-      alarm.nextAt?.isAfter(now) == true
-      ? alarm.nextAt!
-      : alarm.nextOccurrence(now);
+      activeOccurrence(alarm.id)?.snoozedUntil ??
+      alarm.nextAt ??
+      (_registered == null ? alarm.nextOccurrence(now) : now);
 
   void _notify() {
     if (!_disposed) notifyListeners();

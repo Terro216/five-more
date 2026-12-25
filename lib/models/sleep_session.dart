@@ -25,7 +25,14 @@ class SleepSession {
         source.where((e) => !e.alarmId.startsWith('preview:')).toList()
           ..sort((a, b) => a.at.compareTo(b.at));
     final latestEnds = <String, AlarmEvent>{};
+    final starts = <String, DateTime>{};
+    final setups = <String, List<AlarmEvent>>{};
     for (final event in events) {
+      if (event.type == 'fired' || event.type == 'ringing') {
+        starts.putIfAbsent(event.occurrenceId, () => event.at);
+      } else if (event.type == 'armed') {
+        (setups[event.alarmId] ??= []).add(event);
+      }
       if (const [
         'dismissed',
         'emergency',
@@ -38,61 +45,53 @@ class SleepSession {
       ..sort((a, b) => a.at.compareTo(b.at));
     final result = <SleepSession>[];
     for (final end in ends) {
-      final start =
-          events
-              .where(
-                (e) =>
-                    e.occurrenceId == end.occurrenceId &&
-                    const ['fired', 'ringing'].contains(e.type),
-              )
-              .firstOrNull
-              ?.at ??
-          end.at;
+      final start = starts[end.occurrenceId] ?? end.at;
+      final matching = setups[end.alarmId] ?? const <AlarmEvent>[];
       // Setting an alarm shortly before it rings is not evidence of bedtime.
       // Short sleeps need an explicit time in the review instead of this guess.
-      final armed = events
+      final setup = matching
           .where(
             (e) =>
-                e.type == 'armed' &&
-                e.alarmId == end.alarmId &&
                 !e.at.isAfter(start) &&
-                start.difference(e.at) >= const Duration(hours: 3) &&
                 start.difference(e.at) <= const Duration(hours: 36) &&
                 (e.nextAt == null ||
                     e.nextAt!.difference(start).abs() <=
                         const Duration(minutes: 15)),
           )
           .lastOrNull;
+      final armed =
+          setup != null &&
+              start.difference(setup.at) >= const Duration(hours: 3)
+          ? setup
+          : null;
       final previous = result.lastOrNull;
+      final previousStart = previous?.firstStartedAt ?? previous?.lastEvent.at;
+      // A can ring before B but finish after it, for example after a snooze.
+      // Keep the first dismissal as the diary ID and bound the whole interval.
+      final reversed = previousStart != null && start.isBefore(previousStart);
+      final firstStart = reversed ? start : previousStart ?? start;
       final rearmed =
           previous != null &&
-          events.any(
-            (e) =>
-                e.type == 'armed' &&
-                e.alarmId == end.alarmId &&
-                !e.at.isBefore(previous.lastEvent.at) &&
-                e.at.difference(previous.lastEvent.at) <=
-                    const Duration(minutes: 15) &&
-                e.nextAt != null &&
-                e.nextAt!.isAfter(previous.lastEvent.at) &&
-                !e.nextAt!.isAfter(
-                  previous.lastEvent.at.add(const Duration(minutes: 90)),
-                ),
+          setup != null &&
+          end.alarmId == previous.lastEvent.alarmId &&
+          !setup.at.isBefore(previous.lastEvent.at) &&
+          setup.at.difference(previous.lastEvent.at) <=
+              const Duration(minutes: 15) &&
+          setup.nextAt != null &&
+          setup.nextAt!.isAfter(previous.lastEvent.at) &&
+          !setup.nextAt!.isAfter(
+            previous.lastEvent.at.add(const Duration(minutes: 90)),
           );
       final preparedOtherAlarm =
           previous != null &&
           end.alarmId != previous.lastEvent.alarmId &&
-          (armed == null ||
-              armed.at.isBefore(
-                previous.firstStartedAt ?? previous.lastEvent.at,
-              ));
+          (setup == null || setup.at.isBefore(firstStart));
       final close =
           previous != null &&
-          !start.isBefore(previous.firstStartedAt ?? previous.lastEvent.at) &&
+          !(reversed && separateOccurrences.contains(previous.id)) &&
           start.difference(previous.lastEvent.at) <=
               const Duration(minutes: 90) &&
-          end.at.difference(previous.firstStartedAt ?? previous.lastEvent.at) <=
-              const Duration(hours: 3);
+          end.at.difference(firstStart) <= const Duration(hours: 3);
       if (previous != null &&
           !separateOccurrences.contains(end.occurrenceId) &&
           close &&
@@ -103,13 +102,10 @@ class SleepSession {
           lastEvent: end,
           bedtimeCandidate:
               previous.bedtimeCandidate ??
-              (armed != null &&
-                      armed.at.isBefore(
-                        previous.firstStartedAt ?? previous.lastEvent.at,
-                      )
+              (armed != null && armed.at.isBefore(firstStart)
                   ? armed.at
                   : null),
-          firstStartedAt: previous.firstStartedAt,
+          firstStartedAt: firstStart,
         );
       } else {
         result.add(

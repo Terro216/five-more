@@ -111,6 +111,7 @@ void main() {
               (kind) => ![
                 ChallengeKind.mixed,
                 ChallengeKind.qr,
+                ChallengeKind.nfc,
                 ChallengeKind.shake,
                 ChallengeKind.maze,
               ].contains(kind),

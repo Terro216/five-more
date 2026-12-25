@@ -10,6 +10,42 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  final up = List.generate(25, (i) => i + 1);
+  final orders = [
+    up,
+    up.reversed.toList(),
+    [...up.where((n) => n.isOdd), ...up.where((n) => n.isEven)],
+  ];
+  test('each extreme order reshuffles only unsolved numbers', () {
+    final random = Random(21);
+    for (final (round, order) in orders.indexed) {
+      var board = generateSequenceBoard(
+        random,
+        ChallengeDifficulty.extreme,
+        round: round,
+      );
+      expect(board.targets, order);
+      expect(() => board.targets[0] = 2, throwsUnsupportedError);
+      for (final (done, expected) in order.indexed) {
+        expect(
+          board.numbers.where((n) => board.accepts(n, completedCount: done)),
+          [expected],
+        );
+        final next = board.reshuffleRemaining(random, done + 1);
+        expect(next.targets, order);
+        expect(next.numbers.toSet(), up.toSet());
+        for (final n in order.take(done + 1)) {
+          expect(next.solved(n, done + 1), isTrue);
+          expect(next.numbers.indexOf(n), board.numbers.indexOf(n));
+        }
+        if (done < order.length - 2) {
+          expect(next.numbers, isNot(orderedEquals(board.numbers)));
+        }
+        board = next;
+      }
+    }
+  });
+
   test('sequence boards are immutable shuffled permutations at each level', () {
     for (final difficulty in ChallengeDifficulty.values) {
       final expectedCount = [6, 9, 16, 25][difficulty.index];
@@ -50,10 +86,7 @@ void main() {
         kind: ChallengeKind.sequence,
         difficulty: difficulty,
       );
-      expect(
-        session.totalSteps,
-        difficulty.index >= 2 ? difficulty.index + 1 : 2,
-      );
+      expect(session.totalSteps, difficulty.index >= 2 ? 3 : 2);
       expect(
         session.rounds.every((kind) => kind == ChallengeKind.sequence),
         isTrue,
@@ -105,6 +138,60 @@ void main() {
     await tester.tap(number(value));
     await tester.pump();
   }
+
+  testWidgets(
+    'all three extreme boards show the next target and finish in 75 taps',
+    (tester) async {
+      var completed = 0;
+      await showSequence(
+        tester,
+        difficulty: ChallengeDifficulty.extreme,
+        width: 320,
+        height: 640,
+        textScale: 1.5,
+        onComplete: () => completed++,
+        onEmergencyExit: () {},
+      );
+      for (final (round, order) in orders.indexed) {
+        expect(find.text('${round + 1} / 3'), findsOneWidget);
+        for (final value in order) {
+          expect(find.text('Следующее: $value').hitTestable(), findsOneWidget);
+          expect(
+            tester.getSize(number(value)).shortestSide,
+            greaterThanOrEqualTo(48),
+          );
+          expect(
+            find.text('Проблема с заданием').hitTestable(),
+            findsOneWidget,
+          );
+          await tapNumber(tester, value);
+        }
+        await tester.pump(const Duration(milliseconds: 510));
+      }
+      expect(tester.takeException(), isNull);
+      expect(completed, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'a wrong descending tap rolls back one board and repeated solved taps are ignored',
+    (tester) async {
+      await showSequence(tester, difficulty: ChallengeDifficulty.extreme);
+      for (final n in up) {
+        await tapNumber(tester, n);
+      }
+      await tester.pump(const Duration(milliseconds: 510));
+      expect(find.text('От 25 до 1'), findsOneWidget);
+      await tapNumber(tester, 25);
+      await tapNumber(tester, 25);
+      expect(find.text('Следующее: 24'), findsOneWidget);
+      await tapNumber(tester, 23);
+      expect(find.text('1 / 3'), findsOneWidget);
+      expect(find.text('Следующее: 1'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets(
     'wrong numbers reset the current board; repeated taps do not advance',

@@ -80,6 +80,13 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      final nextLevel = find.byKey(const ValueKey('next-level-name'));
+      expect(tester.widget<Text>(nextLevel).data, 'СРЕДНЕ');
+      expect(nextLevel.hitTestable(), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('edit-snooze-minutes')).hitTestable(),
+        findsOneWidget,
+      );
       for (final key in [
         'ringing-start-challenge',
         'ringing-snooze',

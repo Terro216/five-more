@@ -7,21 +7,46 @@ import '../../l10n/strings.dart';
 import '../../models/alarm.dart';
 import '../../models/sleep_entry.dart';
 import '../../models/sleep_session.dart';
+import '../../services/local_database.dart';
 import '../../services/sleep_journal.dart';
 import '../../widgets/time_composer.dart';
 
 String sleepDateLabel(DateTime at) => appDate(at);
 
+Future<void> openSleepWithoutAlarm(
+  BuildContext context,
+  SleepJournal journal,
+  AlarmController controller, {
+  SleepEntry? entry,
+}) => Navigator.push(
+  context,
+  MaterialPageRoute<void>(
+    builder: (_) => SleepReview.withoutAlarm(
+      journal: journal,
+      controller: controller,
+      entry: entry,
+    ),
+  ),
+);
+
 class SleepReview extends StatefulWidget {
   const SleepReview({
     super.key,
     required this.journal,
-    required this.event,
+    required AlarmEvent this.event,
     this.session,
     this.controller,
-  });
+  }) : entry = null;
+  const SleepReview.withoutAlarm({
+    super.key,
+    required this.journal,
+    required AlarmController this.controller,
+    this.entry,
+  }) : event = null,
+       session = null;
   final SleepJournal journal;
-  final AlarmEvent event;
+  final AlarmEvent? event;
+  final SleepEntry? entry;
   final SleepSession? session;
   final AlarmController? controller;
   @override
@@ -29,39 +54,69 @@ class SleepReview extends StatefulWidget {
 }
 
 class _SleepReviewState extends State<SleepReview> {
-  int _sleep = 3, _wake = 3;
+  int? _sleep, _wake;
+  late final SleepReviewBase _base;
   final _comment = TextEditingController();
   bool _saving = false, _separate = false;
   bool _bedEdited = false, _wakeEdited = false;
   late SleepSession? _session = widget.session;
-  AlarmEvent get _event => _session?.lastEvent ?? widget.event;
-  late DateTime _wakeAt = _event.at;
+  bool get _manual => widget.event == null;
+  AlarmEvent? get _event => _session?.lastEvent ?? widget.event;
+  late final String _initialId =
+      widget.entry?.occurrenceId ??
+      _session?.id ??
+      widget.event?.occurrenceId ??
+      'manual:${newAlarmId()}';
+  late DateTime _wakeAt = _event?.at ?? widget.controller!.now;
+  bool get _needsBed => _manual && !_confirmed && !_bedTouched;
   bool _confirmed = false;
   DateTime? _originalBedAt;
   String? _originalBedSource;
   bool _bedTouched = false;
-  late TimeOfDay _bed = _session?.bedtimeCandidate == null
-      ? TimeOfDay(
-          hour: widget.journal.bedHour,
-          minute: widget.journal.bedMinute,
-        )
-      : TimeOfDay.fromDateTime(
-          _session!.bedtimeCandidate!.add(
-            Duration(minutes: widget.journal.fallingAsleepMinutes),
-          ),
-        );
+  DateTime get _estimatedSleep {
+    final journal = widget.journal;
+    final latency = Duration(minutes: journal.fallingAsleepMinutes);
+    final setup = _session?.bedtimeCandidate;
+    if (setup != null) return setup.add(latency);
+    // Both setup and habit describe going to bed. Add sleep latency once,
+    // using the offset at each endpoint when a clock change falls in between.
+    final latest = _wakeAt.subtract(latency);
+    DateTime bedtime(int day) => DateTime(
+      latest.year,
+      latest.month,
+      day,
+      journal.bedHour,
+      journal.bedMinute,
+    );
+    final today = bedtime(latest.day);
+    return (today.isBefore(latest) ? today : bedtime(latest.day - 1)).add(
+      latency,
+    );
+  }
+
+  late TimeOfDay _bed = TimeOfDay.fromDateTime(_estimatedSleep);
   String? _error;
   @override
   void initState() {
     super.initState();
-    widget.controller?.addListener(_newEvents);
+    if (!_manual) widget.controller?.addListener(_newEvents);
     final existing = widget.journal.entries
-        .where((e) => e.occurrenceId == (_session?.id ?? _event.occurrenceId))
+        .where((e) => e.occurrenceId == _initialId)
         .firstOrNull;
-    _comment.text =
-        widget.journal.comments[_session?.id ?? _event.occurrenceId]
-            as String? ??
-        '';
+    _comment.text = widget.journal.comments[_initialId] as String? ?? '';
+    _base = (
+      entry: existing?.toJson(),
+      comment: _comment.text.isEmpty ? null : _comment.text,
+    );
+    if (_manual) {
+      _wakeAt = DateTime(
+        _wakeAt.year,
+        _wakeAt.month,
+        _wakeAt.day,
+        _wakeAt.hour,
+        _wakeAt.minute,
+      );
+    }
     if (existing != null) {
       _confirmed = true;
       _originalBedAt = existing.bedAt;
@@ -86,36 +141,26 @@ class _SleepReviewState extends State<SleepReview> {
           .toSet(),
     );
     final updated = candidates
-        .where((s) => s.occurrences.contains(widget.event.occurrenceId))
+        .where((s) => s.occurrences.contains(widget.event!.occurrenceId))
         .firstOrNull;
-    if (updated == null || updated.lastEvent.eventId == _event.eventId) return;
+    if (updated == null || updated.lastEvent.eventId == _event!.eventId) return;
     setState(() {
       _session = updated;
       if (!_wakeEdited) _wakeAt = updated.lastEvent.at;
-      if (!_bedEdited && updated.bedtimeCandidate != null) {
-        _bed = TimeOfDay.fromDateTime(
-          updated.bedtimeCandidate!.add(
-            Duration(minutes: widget.journal.fallingAsleepMinutes),
-          ),
-        );
-      }
+      if (!_bedEdited) _bed = TimeOfDay.fromDateTime(_estimatedSleep);
     });
   }
 
   @override
   void dispose() {
-    widget.controller?.removeListener(_newEvents);
+    if (!_manual) widget.controller?.removeListener(_newEvents);
     _comment.dispose();
     super.dispose();
   }
 
   DateTime get _bedAt {
     if (!_bedTouched && _originalBedAt != null) return _originalBedAt!;
-    if (!_bedEdited && !_confirmed && _session?.bedtimeCandidate != null) {
-      return _session!.bedtimeCandidate!.add(
-        Duration(minutes: widget.journal.fallingAsleepMinutes),
-      );
-    }
+    if (!_bedEdited && !_confirmed) return _estimatedSleep;
     final wake = _wakeAt;
     var value = DateTime(
       wake.year,
@@ -136,10 +181,43 @@ class _SleepReviewState extends State<SleepReview> {
     return value;
   }
 
+  void _updateWake(DateTime date, TimeOfDay time) {
+    setState(() {
+      _wakeAt = DateTime(
+        date.year,
+        date.month,
+        date.day,
+        time.hour,
+        time.minute,
+      );
+      _wakeEdited = true;
+      if (!_bedEdited && !_confirmed) {
+        _bed = TimeOfDay.fromDateTime(_estimatedSleep);
+      }
+      if (_manual && _confirmed) _bedTouched = true;
+      _error = null;
+    });
+  }
+
+  Future<void> _pickDate() async {
+    final now = widget.controller!.now;
+    final date = await showDatePicker(
+      context: context,
+      firstDate: DateTime(1970),
+      lastDate: now,
+      initialDate: _wakeAt.isAfter(now) ? now : _wakeAt,
+      currentDate: now,
+      helpText: context.strings.wakeDate,
+    );
+    if (date != null && mounted) {
+      _updateWake(date, TimeOfDay.fromDateTime(_wakeAt));
+    }
+  }
+
   Widget _rating(
     String title,
     String endpoints,
-    int value,
+    int? value,
     ValueChanged<int> change,
   ) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -172,35 +250,56 @@ class _SleepReviewState extends State<SleepReview> {
           MediaQuery.paddingOf(context).copyWith(top: 0) +
           const EdgeInsets.all(24),
       children: [
-        Text(
-          context.strings.sleepEnding(sleepDateLabel(_wakeAt)),
-          style: Theme.of(context).textTheme.titleLarge,
-        ),
+        if (_manual)
+          ListTile(
+            key: const ValueKey('sleep-wake-date'),
+            contentPadding: EdgeInsets.zero,
+            title: Text(context.strings.sleepWithoutAlarm),
+            subtitle: Text(context.strings.wokeOn(sleepDateLabel(_wakeAt))),
+            trailing: const Icon(Icons.calendar_today_outlined),
+            onTap: _saving ? null : _pickDate,
+          )
+        else
+          Text(
+            context.strings.sleepEnding(sleepDateLabel(_wakeAt)),
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
         const SizedBox(height: 24),
         _rating(
           context.strings.sleepQuality,
           context.strings.label1Poor5Good,
           _sleep,
-          (v) => setState(() => _sleep = v),
+          (v) => setState(() {
+            _error = null;
+            _sleep = v;
+          }),
         ),
         const SizedBox(height: 24),
         _rating(
           context.strings.easeOfWaking,
           context.strings.label1Difficult5Easy,
           _wake,
-          (v) => setState(() => _wake = v),
+          (v) => setState(() {
+            _error = null;
+            _wake = v;
+          }),
         ),
         const SizedBox(height: 24),
         ListTile(
+          key: const ValueKey('sleep-bed-time'),
           contentPadding: EdgeInsets.zero,
           title: Text(context.strings.estimatedTimeYouFellAsleep),
-          subtitle: Text(
-            '${clockLabel(_bed)} · ${_bedEdited
-                ? context.strings.enteredManually
-                : (_originalBedSource ?? (_session?.bedtimeCandidate == null ? "habit" : "alarm_setup")) == "habit"
-                ? context.strings.usualBedtime
-                : context.strings.alarmSetupMin(widget.journal.fallingAsleepMinutes)}',
-          ),
+          subtitle: _needsBed
+              ? Text(context.strings.chooseSleepTime)
+              : _manual
+              ? Text('${clockLabel(_bed)} · ${sleepDateLabel(_bedAt)}')
+              : Text(
+                  '${clockLabel(_bed)} · ${_bedEdited
+                      ? context.strings.enteredManually
+                      : (_originalBedSource ?? (_session?.bedtimeCandidate == null ? "habit" : "alarm_setup")) == "habit"
+                      ? context.strings.usualBedtime
+                      : context.strings.alarmSetupMin(widget.journal.fallingAsleepMinutes)}',
+                ),
           trailing: const Icon(Icons.edit_outlined),
           onTap: _saving
               ? null
@@ -215,14 +314,22 @@ class _SleepReviewState extends State<SleepReview> {
                       _bed = value;
                       _bedEdited = true;
                       _bedTouched = true;
+                      _error = null;
                     });
                   }
                 },
         ),
         ListTile(
+          key: const ValueKey('sleep-wake-time'),
           contentPadding: EdgeInsets.zero,
           title: Text(context.strings.wakeUpTime),
-          subtitle: Text(clockLabel(TimeOfDay.fromDateTime(_wakeAt))),
+          subtitle: Text(
+            _manual || _wakeEdited
+                ? clockLabel(TimeOfDay.fromDateTime(_wakeAt))
+                : context.strings.fromDismissal(
+                    clockLabel(TimeOfDay.fromDateTime(_wakeAt)),
+                  ),
+          ),
           trailing: const Icon(Icons.edit_outlined),
           onTap: _saving
               ? null
@@ -233,16 +340,7 @@ class _SleepReviewState extends State<SleepReview> {
                     title: context.strings.whenDidYouWakeUp,
                   );
                   if (value != null && mounted) {
-                    setState(() {
-                      _wakeAt = DateTime(
-                        _wakeAt.year,
-                        _wakeAt.month,
-                        _wakeAt.day,
-                        value.hour,
-                        value.minute,
-                      );
-                      _wakeEdited = true;
-                    });
+                    _updateWake(_wakeAt, value);
                   }
                 },
         ),
@@ -275,10 +373,11 @@ class _SleepReviewState extends State<SleepReview> {
                     });
                   },
           ),
-        Text(
-          context.strings.estimatedSleep(remainingLabel(_wakeAt, _bedAt)),
-          style: TextStyle(color: context.palette.morning),
-        ),
+        if (!_needsBed)
+          Text(
+            context.strings.estimatedSleep(remainingLabel(_wakeAt, _bedAt)),
+            style: TextStyle(color: context.palette.morning),
+          ),
         const SizedBox(height: 24),
         TextField(
           controller: _comment,
@@ -299,10 +398,11 @@ class _SleepReviewState extends State<SleepReview> {
               ?.copyWith(color: context.palette.muted),
         ),
         const SizedBox(height: 16),
-        Text(
-          context.strings.wakeTimeEstimateHint,
-          style: TextStyle(color: context.palette.muted, height: 1.5),
-        ),
+        if (!_manual)
+          Text(
+            context.strings.wakeTimeEstimateHint,
+            style: TextStyle(color: context.palette.muted, height: 1.5),
+          ),
         if (_error != null)
           Text(
             _error!,
@@ -313,22 +413,40 @@ class _SleepReviewState extends State<SleepReview> {
           onPressed: _saving
               ? null
               : () async {
-                  if (!_bedAt.isBefore(_wakeAt)) {
+                  if (_needsBed) {
+                    setState(() => _error = context.strings.chooseSleepTime);
+                    return;
+                  }
+                  if (_manual && _wakeAt.isAfter(widget.controller!.now)) {
+                    setState(() => _error = context.strings.futureWakeTime);
+                    return;
+                  }
+                  if (!_bedAt.isBefore(_wakeAt) ||
+                      (_manual && _bed == TimeOfDay.fromDateTime(_wakeAt))) {
                     setState(
                       () => _error = context.strings.invalidSleepInterval,
                     );
                     return;
                   }
+                  if (_sleep == null || _wake == null) {
+                    setState(() => _error = context.strings.chooseBothRatings);
+                    return;
+                  }
+                  final id = _confirmed
+                      ? _initialId
+                      : _separate
+                      ? _event!.occurrenceId
+                      : _session?.id ?? _initialId;
                   setState(() => _saving = true);
                   try {
                     await widget.journal.saveEntry(
                       SleepEntry(
-                        occurrenceId: _separate
-                            ? _event.occurrenceId
-                            : _session?.id ?? _event.occurrenceId,
-                        occurrences: _separate
-                            ? [_event.occurrenceId]
-                            : _session?.occurrences ?? [_event.occurrenceId],
+                        occurrenceId: id,
+                        occurrences: _manual
+                            ? const []
+                            : _separate
+                            ? [_event!.occurrenceId]
+                            : _session?.occurrences ?? [_initialId],
                         separate: _separate,
                         bedSource: !_bedTouched && _originalBedSource != null
                             ? _originalBedSource!
@@ -337,25 +455,44 @@ class _SleepReviewState extends State<SleepReview> {
                             : _session?.bedtimeCandidate == null
                             ? 'habit'
                             : 'alarm_setup',
-                        wakeSource: _wakeEdited ? 'manual' : 'alarm',
+                        wakeSource: _manual || _wakeEdited ? 'manual' : 'alarm',
                         wokeAt: _wakeAt,
                         bedAt: _bedAt,
-                        sleepQuality: _sleep,
-                        wakeQuality: _wake,
+                        sleepQuality: _sleep!,
+                        wakeQuality: _wake!,
                       ),
-                      comment: _comment.text,
-                      firstEstimate: {
-                        'bedtimeCandidate':
-                            _session?.bedtimeCandidate?.millisecondsSinceEpoch,
-                        'fallingAsleepMinutes':
-                            widget.journal.fallingAsleepMinutes,
-                        'source': _session?.bedtimeCandidate == null
-                            ? 'habit'
-                            : 'alarm_setup',
-                        'wakeAt': _event.at.millisecondsSinceEpoch,
-                      },
+                      base: id == _initialId
+                          ? _base
+                          : (entry: null, comment: null),
+                      comment: _comment.text == (_base.comment ?? '')
+                          ? null
+                          : _comment.text,
+                      firstEstimate: _confirmed
+                          ? null
+                          : {
+                              'bedtimeCandidate': _session
+                                  ?.bedtimeCandidate
+                                  ?.millisecondsSinceEpoch,
+                              'fallingAsleepMinutes':
+                                  widget.journal.fallingAsleepMinutes,
+                              'source': _manual
+                                  ? 'manual'
+                                  : _session?.bedtimeCandidate == null
+                                  ? 'habit'
+                                  : 'alarm_setup',
+                              'wakeAt': (_event?.at ?? _wakeAt)
+                                  .millisecondsSinceEpoch,
+                            },
                     );
                     if (context.mounted) Navigator.pop(context);
+                  } on SleepReviewConflict {
+                    await widget.journal.refreshSyncedReviews();
+                    if (mounted) {
+                      setState(() {
+                        _saving = false;
+                        _error = context.strings.sleepEntryChanged;
+                      });
+                    }
                   } catch (_) {
                     if (mounted) {
                       setState(() {

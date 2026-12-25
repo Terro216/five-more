@@ -76,7 +76,14 @@ void main() {
       home: (controller) => AlarmHome(controller: controller),
     );
     expect(find.byTooltip('Ещё пять'), findsOneWidget);
-    for (final tooltip in ['Светлая тема', 'Проверка телефона']) {
+    expect(
+      find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byType(IconButton),
+      ),
+      findsOneWidget,
+    );
+    for (final tooltip in ['Настройки']) {
       expect(find.byTooltip(tooltip).hitTestable(), findsOneWidget);
       final rect = tester.getRect(find.byTooltip(tooltip));
       expect(rect.left, greaterThanOrEqualTo(0));

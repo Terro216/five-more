@@ -1,9 +1,13 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/theme.dart';
 import '../../l10n/strings.dart';
+import '../../models/alarm.dart';
+import '../../models/sleep_entry.dart';
 import '../../services/sync_service.dart';
 
 class SyncScreen extends StatefulWidget {
@@ -23,7 +27,7 @@ class _SyncScreenState extends State<SyncScreen> {
   @override
   void initState() {
     super.initState();
-    if (sync.signedIn) _run(sync.refreshAccount);
+    if (sync.signedIn && sync.ready) _run(sync.refreshAccount);
   }
 
   @override
@@ -36,8 +40,12 @@ class _SyncScreenState extends State<SyncScreen> {
   Future<void> _run(
     Future<void> Function() operation, {
     String? failureMessage,
+    bool withdrawingConsent = false,
   }) async {
-    if (_working) return;
+    // A transfer can be waiting on the native file reader. Revocation must
+    // reach the service immediately, including when a login started sync.
+    final ownsProgress = !_working;
+    if (!ownsProgress && !withdrawingConsent) return;
     setState(() {
       _working = true;
       _error = null;
@@ -53,13 +61,21 @@ class _SyncScreenState extends State<SyncScreen> {
         );
       }
     } finally {
-      if (mounted) setState(() => _working = false);
+      if (mounted && ownsProgress) setState(() => _working = false);
     }
+  }
+
+  ValueChanged<bool>? _consentToggle(
+    bool enabled,
+    Future<void> Function(bool) change,
+  ) {
+    if (_working && !enabled) return null;
+    return (value) => _run(() => change(value), withdrawingConsent: !value);
   }
 
   Future<void> _showRecovery(String? key) async {
     if (key == null || !mounted) return;
-    await showDialog<void>(
+    final saved = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (context) => PopScope(
@@ -83,14 +99,153 @@ class _SyncScreenState extends State<SyncScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(context),
+              onPressed: () => Navigator.pop(context, true),
               child: Text(context.strings.iveSavedMyKey),
             ),
           ],
         ),
       ),
     );
-    await sync.acknowledgeRecoveryKey();
+    if (saved == true) await sync.acknowledgeRecoveryKey();
+  }
+
+  Future<void> _detach() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(context.strings.syncDetach),
+        content: Text(context.strings.syncDetachDetails),
+        scrollable: true,
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: Text(context.strings.cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(context.strings.syncKeepOffline),
+          ),
+        ],
+      ),
+    );
+    if (mounted && confirmed == true) await _run(sync.detachHistory);
+  }
+
+  String _describe(Map<String, Object?> row) {
+    final strings = context.strings;
+    final raw = row['data'];
+    final data =
+        (raw is String ? jsonDecode(raw) : raw) as Map<String, dynamic>;
+    String time(Object? millis) => millis is int && millis > 0
+        ? appDateTime(DateTime.fromMillisecondsSinceEpoch(millis))
+        : '';
+    final date = time(row['at']);
+    if (row['deleted'] == 1 || row['deleted'] == true) {
+      return [date, strings.syncDeleted].where((s) => s.isNotEmpty).join(' · ');
+    }
+    return switch (row['kind']) {
+      'sleep' => [
+        '${time(data['bedAt'])} – ${time(data['wokeAt'])}',
+        strings.sleepRatingsSummary(
+          data['sleepQuality'] as int,
+          data['wakeQuality'] as int,
+          '',
+        ),
+      ].join('\n'),
+      'journal' => [
+        if (date.isNotEmpty) date,
+        if (data['skipped'] == true) strings.ratingSkipped,
+        data['comment'] as String? ?? strings.syncNoComment,
+        if (data['estimate'] is Map &&
+            data['estimate']['bedtimeCandidate'] is int)
+          time(data['estimate']['bedtimeCandidate']),
+      ].join('\n'),
+      'note' => '$date · ${voiceDurationLabel(data['seconds'] as int)}',
+      _ => '$date · ${AlarmEvent.fromJson(data).label}',
+    };
+  }
+
+  Widget _conflict(SyncConflict conflict) {
+    final strings = context.strings;
+    Widget choice(String label, String preview, bool keep) => Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: Theme.of(context).textTheme.titleSmall),
+          SelectableText(preview),
+          if (!keep || conflict.remote['kind'] != 'event')
+            OutlinedButton(
+              onPressed: _working || sync.busy
+                  ? null
+                  : () => _run(
+                      () => sync.resolveConflict(conflict, keepLocal: keep),
+                    ),
+              child: Text(
+                keep ? strings.syncKeepPhone : strings.syncKeepServer,
+              ),
+            ),
+        ],
+      ),
+    );
+    return ExpansionTile(
+      key: ValueKey(
+        "conflict-${conflict.remote['kind']}-${conflict.remote['id']}",
+      ),
+      tilePadding: EdgeInsets.zero,
+      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+      title: Text(switch (conflict.remote['kind']) {
+        'journal' => strings.sleepDiary,
+        'sleep' => strings.sleepQuality,
+        'note' => strings.uploadVoiceRecordings,
+        _ => strings.alarmEvent,
+      }),
+      subtitle: Text(
+        _describe(conflict.local).split('\n').first,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+      ),
+      children: [
+        choice(strings.thisPhonesVersion, _describe(conflict.local), true),
+        choice(strings.serverVersion, _describe(conflict.remote), false),
+      ],
+    );
+  }
+
+  void _showAudioStates() {
+    Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (context) => Scaffold(
+          appBar: AppBar(title: Text(context.strings.syncAudioStatus)),
+          body: AnimatedBuilder(
+            animation: sync,
+            builder: (context, _) {
+              final current = sync.audioStates.values.toList();
+              return ListView.builder(
+                itemCount: current.length,
+                itemBuilder: (context, index) {
+                  final item = current[index];
+                  return ListTile(
+                    title: Text(appDateTime(item.at)),
+                    subtitle: Text(switch (item.state) {
+                      AudioSyncState.uploaded =>
+                        context.strings.syncAudioUploaded,
+                      AudioSyncState.pending =>
+                        context.strings.syncAudioPending,
+                      AudioSyncState.deleting =>
+                        context.strings.syncAudioDeleting,
+                      AudioSyncState.unavailable =>
+                        context.strings.syncAudioUnavailable,
+                    }),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -105,7 +260,41 @@ class _SyncScreenState extends State<SyncScreen> {
         children: [
           if (kIsWeb)
             Text(context.strings.syncIsAvailableInTheMobileApp)
-          else if (!sync.signedIn) ...[
+          else if (sync.loadFailed)
+            OutlinedButton(
+              onPressed: _working
+                  ? null
+                  : () => _run(() async {
+                      await sync.load();
+                      if (mounted) _endpoint.text = sync.endpoint;
+                    }),
+              child: Text(context.strings.tryAgain),
+            )
+          else if (!sync.ready)
+            const LinearProgressIndicator()
+          else if (sync.recoveryInProgress) ...[
+            Text(context.strings.syncRecoveryPending),
+            const SizedBox(height: 12),
+            if (sync.pendingRecoveryKey != null)
+              FilledButton(
+                onPressed: _working
+                    ? null
+                    : () => _run(() => _showRecovery(sync.pendingRecoveryKey)),
+                child: Text(context.strings.saveRecoveryKey),
+              )
+            else
+              FilledButton(
+                onPressed: _working
+                    ? null
+                    : () => _run(() async {
+                        final key = await sync.resumeRecovery();
+                        _recovery.clear();
+                        await _showRecovery(key);
+                        await sync.sync();
+                      }),
+                child: Text(context.strings.syncResumeRecovery),
+              ),
+          ] else if (!sync.signedIn) ...[
             Text(
               context.strings.takeYourHistoryWithYou,
               style: AppTypography.heading,
@@ -128,19 +317,21 @@ class _SyncScreenState extends State<SyncScreen> {
               ),
               const SizedBox(height: 16),
             ],
-            FilledButton(
-              onPressed: _working
-                  ? null
-                  : () => _run(
-                      () async {
-                        sync.configureEndpoint(_endpoint.text);
-                        await _showRecovery(await sync.register());
-                        await sync.sync();
-                      },
-                      failureMessage: context.strings.passkeyRegistrationError,
-                    ),
-              child: Text(context.strings.enableWithPasskey),
-            ),
+            if (!sync.historyBound)
+              FilledButton(
+                onPressed: _working
+                    ? null
+                    : () => _run(
+                        () async {
+                          sync.configureEndpoint(_endpoint.text);
+                          await _showRecovery(await sync.register());
+                          await sync.sync();
+                        },
+                        failureMessage:
+                            context.strings.passkeyRegistrationError,
+                      ),
+                child: Text(context.strings.enableWithPasskey),
+              ),
             const SizedBox(height: 8),
             OutlinedButton(
               onPressed: _working
@@ -184,31 +375,36 @@ class _SyncScreenState extends State<SyncScreen> {
                 ),
               ],
             ),
+            if (sync.historyBound)
+              TextButton(
+                onPressed: _working || sync.busy ? null : _detach,
+                child: Text(context.strings.syncDetach),
+              ),
           ] else ...[
-            if (sync.pendingRecoveryKey != null)
+            if (sync.pendingRecoveryKey != null) ...[
+              Text(context.strings.syncSaveBeforeLogout),
               FilledButton(
                 onPressed: _working
                     ? null
                     : () => _run(() => _showRecovery(sync.pendingRecoveryKey)),
                 child: Text(context.strings.saveRecoveryKey),
               ),
+            ],
             SwitchListTile.adaptive(
               contentPadding: EdgeInsets.zero,
               title: Text(context.strings.historyAndSleepRatings),
               subtitle: Text(context.strings.sendChangesWhileTheAppIsOpen),
               value: sync.enabled,
-              onChanged: _working
-                  ? null
-                  : (value) => _run(() => sync.setEnabled(value)),
+              onChanged: _consentToggle(sync.enabled, sync.setEnabled),
             ),
             SwitchListTile.adaptive(
               contentPadding: EdgeInsets.zero,
               title: Text(context.strings.sleepDiary),
               subtitle: Text(context.strings.journalSyncScope),
               value: sync.journalEnabled,
-              onChanged: _working || !sync.enabled
-                  ? null
-                  : (value) => _run(() => sync.setJournalEnabled(value)),
+              onChanged: sync.enabled || sync.journalEnabled
+                  ? _consentToggle(sync.journalEnabled, sync.setJournalEnabled)
+                  : null,
             ),
             if (sync.audioAllowed)
               SwitchListTile.adaptive(
@@ -218,9 +414,18 @@ class _SyncScreenState extends State<SyncScreen> {
                   context.strings.theServerCanReadTheseRecordingsAvailable,
                 ),
                 value: sync.audioEnabled,
-                onChanged: _working
-                    ? null
-                    : (value) => _run(() => sync.setAudioEnabled(value)),
+                onChanged: sync.enabled || sync.audioEnabled
+                    ? _consentToggle(sync.audioEnabled, sync.setAudioEnabled)
+                    : null,
+              ),
+            if (sync.audioEnabled &&
+                sync.enabled &&
+                sync.audioStates.isNotEmpty)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(context.strings.syncAudioStatus),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: _showAudioStates,
               ),
             const SizedBox(height: 12),
             Text(
@@ -235,7 +440,8 @@ class _SyncScreenState extends State<SyncScreen> {
             ),
             const SizedBox(height: 12),
             OutlinedButton.icon(
-              onPressed: _working || sync.busy || !sync.enabled
+              onPressed:
+                  _working || sync.busy || !sync.enabled || sync.sessionExpired
                   ? null
                   : () => _run(sync.sync),
               icon: const Icon(Icons.sync_rounded),
@@ -244,27 +450,7 @@ class _SyncScreenState extends State<SyncScreen> {
             if (sync.conflicts.isNotEmpty) ...[
               const SizedBox(height: 16),
               Text(context.strings.ratingConflictPrompt),
-              Wrap(
-                spacing: 8,
-                children: [
-                  TextButton(
-                    onPressed: _working
-                        ? null
-                        : () => _run(
-                            () => sync.resolveConflicts(keepLocal: true),
-                          ),
-                    child: Text(context.strings.thisPhonesVersion),
-                  ),
-                  TextButton(
-                    onPressed: _working
-                        ? null
-                        : () => _run(
-                            () => sync.resolveConflicts(keepLocal: false),
-                          ),
-                    child: Text(context.strings.serverVersion),
-                  ),
-                ],
-              ),
+              for (final conflict in sync.conflicts) _conflict(conflict),
             ],
             const SizedBox(height: 24),
             Text(
@@ -335,7 +521,7 @@ class _SyncScreenState extends State<SyncScreen> {
             const Divider(),
             const SizedBox(height: 16),
             TextButton(
-              onPressed: _working
+              onPressed: _working || sync.pendingRecoveryKey != null
                   ? null
                   : () async {
                       final confirmed = await showDialog<bool>(

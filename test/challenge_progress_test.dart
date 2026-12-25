@@ -91,7 +91,11 @@ void main() {
               .widgetList<FilledButton>(options)
               .map((button) => button.style!.foregroundColor!.resolve({})!)
               .toSet();
-          expect(colors.length, 8);
+          final byInk = find
+              .text(appStrings.chooseByButtonInk)
+              .evaluate()
+              .isNotEmpty;
+          expect(colors.length, byInk ? equals(8) : isIn([1, 4, 8]));
           final surface = tester.element(card).palette.panel.computeLuminance();
           for (final color in colors) {
             final lum = color.computeLuminance();
@@ -101,10 +105,21 @@ void main() {
             expect(contrast, greaterThanOrEqualTo(4.5));
           }
           final other = answer == word ? ink : word;
-          final target = find.widgetWithText(
-            FilledButton,
-            (round == 2 ? other : answer).label,
-          );
+          final expected = (round == 2 ? other : answer).label;
+          final target = byInk
+              ? find.ancestor(
+                  of: find.byWidgetPredicate(
+                    (w) =>
+                        w is Text &&
+                        w.semanticsLabel ==
+                            appStrings.theWordIsTheInkIsChoose(
+                              w.data ?? '',
+                              expected,
+                            ),
+                  ),
+                  matching: options,
+                )
+              : find.widgetWithText(FilledButton, expected);
           await tester.ensureVisible(target);
           await tester.pumpAndSettle();
           expect(target.hitTestable(), findsOneWidget);
@@ -115,7 +130,16 @@ void main() {
           expect(scroll.pixels, offsetAtTap);
           expect(tester.getRect(exit), exitBounds);
           await tester.pump(const Duration(milliseconds: 550));
-          await tester.pump();
+          await tester.pumpAndSettle();
+          final cue =
+              find.text(appStrings.chooseByButtonInk).evaluate().isNotEmpty
+              ? find.text(appStrings.chooseByButtonInk)
+              : find.text(appStrings.chooseByButtonLabel);
+          expect(tester.getTopLeft(cue).dy, greaterThanOrEqualTo(0));
+          expect(
+            tester.getTopLeft(cue).dy,
+            lessThan(tester.getTopLeft(exit).dy),
+          );
           expect(tester.takeException(), isNull);
         }
         await tester.pumpWidget(const SizedBox.shrink());
@@ -221,8 +245,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 1));
       expect(completed, 1);
-      final checkpoint =
-          jsonDecode(prefs.getString('five_more.challenge.v1')!) as Map;
+      final checkpoint = jsonDecode(
+        prefs.getString('five_more.challenge.v2.occurrence:0')!,
+      ) as Map;
       expect(checkpoint['session']['completedSteps'], 2);
     },
   );

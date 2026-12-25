@@ -20,9 +20,6 @@ Future<void> main() async {
   try {
     await AppearanceSettings.instance.load();
   } catch (_) {}
-  try {
-    await PhraseLibrary.instance.load();
-  } catch (_) {}
   final controller = AlarmController(
     gateway: NativeAlarmGateway(),
     storage: LocalAlarmStorage(),
@@ -38,5 +35,8 @@ Future<void> main() async {
     PhraseLibrary.instance.setAlarmRinging(!kIsWeb && blocked);
   });
   runApp(FiveMoreApp(controller: controller));
-  unawaited(SyncService.instance.load());
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(PhraseLibrary.instance.load().catchError((Object _) {}));
+    unawaited(SyncService.instance.load());
+  });
 }

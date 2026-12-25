@@ -16,9 +16,19 @@ import 'ui_helpers.dart';
 class _MinuteGateway extends FakeAlarmGateway {
   int? selected;
   @override
-  Future<AlarmResult> snooze(String id, {int? minutes}) async {
+  Future<AlarmResult> snooze(
+    String id, {
+    required String occurrenceId,
+    required int generation,
+    int? minutes,
+  }) async {
     selected = minutes;
-    return super.snooze(id, minutes: minutes);
+    return super.snooze(
+      id,
+      occurrenceId: occurrenceId,
+      generation: generation,
+      minutes: minutes,
+    );
   }
 }
 

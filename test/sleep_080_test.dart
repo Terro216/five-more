@@ -85,6 +85,31 @@ void main() {
     ]);
     expect(SleepSession.fromEvents(events), hasLength(2));
   });
+  test(
+    'overlapping alarms completed in reverse order offer one bounded review',
+    () {
+      final start = DateTime(2026, 12, 12, 7);
+      DateTime after(int minutes) => start.add(Duration(minutes: minutes));
+      final events = [
+        e('a1', 'a', 'one', 'fired', start),
+        e('b1', 'b', 'two', 'fired', after(1)),
+        e('a2', 'a', 'one', 'snoozed', after(2)),
+        e('b2', 'b', 'two', 'dismissed', after(3)),
+        e('a3', 'a', 'one', 'fired', after(7)),
+        e('a4', 'a', 'one', 'dismissed', after(8)),
+      ];
+      final session = SleepSession.fromEvents(events).single;
+      expect(session.occurrences, ['two', 'one']);
+      expect(session.firstStartedAt, start);
+      expect(session.lastEvent.at, after(8));
+      expect(
+        SleepSession.fromEvents(events, separateOccurrences: {'one'}),
+        hasLength(2),
+      );
+      events[5] = e('a4', 'a', 'one', 'dismissed', after(181));
+      expect(SleepSession.fromEvents(events), hasLength(2));
+    },
+  );
   test('week-old setup does not become a fresh bedtime', () {
     final now = DateTime(2026, 11, 10, 7);
     expect(

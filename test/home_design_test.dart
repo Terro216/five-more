@@ -75,6 +75,45 @@ void main() {
     return controller;
   }
 
+  testWidgets('only non-default alarm sounds have a localized caption', (
+    tester,
+  ) async {
+    const file =
+        'My very long morning soundtrack with an extended instrumental intro.mp3';
+    await showHome(
+      tester,
+      gateway: FakeAlarmGateway(),
+      width: 320,
+      textScale: 2,
+      alarms: [
+        _morning.copyWith(soundLabel: 'Stale label'),
+        const Alarm(
+          id: 'tone',
+          hour: 8,
+          minute: 10,
+          sound: 'sunrise',
+          soundLabel: 'Gentle sunrise',
+        ),
+        const Alarm(
+          id: 'file',
+          hour: 9,
+          minute: 20,
+          sound: 'file:123',
+          soundLabel: file,
+        ),
+      ],
+    );
+    expect(find.byKey(const ValueKey('alarm-sound-morning')), findsNothing);
+    expect(find.text('Stale label'), findsNothing);
+    await tester.scrollUntilVisible(find.text(appStrings.gentleSunrise), 180);
+    expect(find.text('Gentle sunrise'), findsNothing);
+    await tester.scrollUntilVisible(find.text(file), 180);
+    expect(tester.widget<Text>(find.text(file)).maxLines, 2);
+    expect(find.text('file:123'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'enabling a later alarm shows its confirmed time and disabling clears the notice',
     (tester) async {

@@ -26,12 +26,22 @@ class _FailingAlarmGateway extends FakeAlarmGateway {
   final emergencyFlags = <bool>[];
 
   @override
-  Future<AlarmResult> snooze(String id, {int? minutes}) async {
+  Future<AlarmResult> snooze(
+    String id, {
+    required String occurrenceId,
+    required int generation,
+    int? minutes,
+  }) async {
     if (rejectSnooze) {
       snoozeCalls.add(id);
       return const AlarmResult(ok: false, error: _longError);
     }
-    return super.snooze(id);
+    return super.snooze(
+      id,
+      occurrenceId: occurrenceId,
+      generation: generation,
+      minutes: minutes,
+    );
   }
 
   @override

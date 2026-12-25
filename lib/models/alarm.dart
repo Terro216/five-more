@@ -28,6 +28,14 @@ DateTime? parseNextTimestamp(Object? value) =>
 int intValue(Object? value, int fallback) =>
     value is num ? value.toInt() : fallback;
 
+Map<String, String> get alarmSounds => {
+  'system': appStrings.systemAlarmSound,
+  'classic': appStrings.classicRing,
+  'sunrise': appStrings.gentleSunrise,
+  'arcade': appStrings.arcadeMorning,
+  'pulse': appStrings.pulse,
+};
+
 class Alarm {
   const Alarm({
     required this.id,
@@ -53,6 +61,7 @@ class Alarm {
     this.oneShotAt,
     this.mixOrder = const [],
     this.qrValue = '',
+    this.nfcDigest = '',
     this.background = '',
     this.backgroundFrame = const BackgroundFrame(),
     this.sound = 'system',
@@ -95,12 +104,28 @@ class Alarm {
   final DateTime? oneShotAt;
   final List<ChallengeKind> mixOrder;
   final String qrValue;
+  final String nfcDigest;
+  bool uses(ChallengeKind kind) =>
+      requiresChallenge &&
+      (challengeKind == kind ||
+          (challengeKind == ChallengeKind.mixed && mixOrder.contains(kind)));
+  bool get fixedChallenge =>
+      challengeKind == ChallengeKind.qr ||
+      challengeKind == ChallengeKind.nfc ||
+      (challengeKind == ChallengeKind.mixed &&
+          mixOrder.isNotEmpty &&
+          mixOrder.every(
+            (k) => k == ChallengeKind.qr || k == ChallengeKind.nfc,
+          ));
   final String background;
   final BackgroundFrame backgroundFrame;
   final String sound;
   final String soundLabel;
 
   String get timeLabel => appClock(hour, minute);
+  String get displaySound =>
+      alarmSounds[sound] ??
+      (soundLabel.trim().isEmpty ? appStrings.customAudio : soundLabel.trim());
   String get displayTitle =>
       id.startsWith('preview:') ? appStrings.testAlarmLabel : title.trim();
   String get systemTitle =>
@@ -167,15 +192,19 @@ class Alarm {
     bool clearOneShotAt = false,
     List<ChallengeKind>? mixOrder,
     String? qrValue,
+    String? nfcDigest,
     String? background,
     BackgroundFrame? backgroundFrame,
     String? sound,
     String? soundLabel,
   }) => Alarm(
     id: id,
-    oneShotAt: clearOneShotAt ? null : oneShotAt ?? this.oneShotAt,
+    oneShotAt: clearOneShotAt || (weekdays ?? this.weekdays).isNotEmpty
+        ? null
+        : oneShotAt ?? this.oneShotAt,
     mixOrder: List.unmodifiable(mixOrder ?? this.mixOrder),
     qrValue: qrValue ?? this.qrValue,
+    nfcDigest: nfcDigest ?? this.nfcDigest,
     background: background ?? this.background,
     backgroundFrame: backgroundFrame ?? this.backgroundFrame,
     sound: sound ?? this.sound,
@@ -208,6 +237,7 @@ class Alarm {
     'oneShotAt': oneShotAt?.millisecondsSinceEpoch,
     'mixOrder': mixOrder.map((kind) => kind.name).toList(),
     'qrValue': qrValue,
+    if (nfcDigest.isNotEmpty) 'nfcDigest': nfcDigest,
     'background': background,
     'backgroundFrame': backgroundFrame.toJson(),
     'sound': sound,
@@ -256,6 +286,7 @@ class Alarm {
           .take(12)
           .toList(),
       qrValue: json['qrValue'] as String? ?? '',
+      nfcDigest: json['nfcDigest'] as String? ?? '',
       background: validBackgroundName(json['background'])
           ? json['background'] as String
           : '',
@@ -319,6 +350,7 @@ String alarmRepeatLabel(Alarm alarm) {
 
 class AlarmEvent {
   const AlarmEvent({
+    this.exitKind,
     required this.eventId,
     required this.alarmId,
     required this.occurrenceId,
@@ -332,6 +364,7 @@ class AlarmEvent {
   // Native delivery metadata only. Deliberately excluded from history/sync JSON.
   // Cleanup finishes before acknowledgement; replay still carries this token.
   final String configurationId;
+  final String? exitKind;
   final String eventId;
   final String alarmId;
   final String occurrenceId;
@@ -344,6 +377,7 @@ class AlarmEvent {
   factory AlarmEvent.fromJson(Map<String, dynamic> json) => AlarmEvent(
     configurationId: json['configurationId'] as String? ?? '',
     eventId: json['eventId'] as String,
+    exitKind: json['exitKind'] as String?,
     alarmId: json['id'] as String? ?? '',
     occurrenceId: json['occurrenceId'] as String? ?? '',
     type: json['type'] as String? ?? 'unknown',
@@ -386,10 +420,12 @@ class RingingAlarm {
     this.snoozedMinutes,
     this.quietUsed = 0,
     this.quietRemainingSeconds = 0,
+    this.waitingAlarms = 0,
     this.snoozedUntil,
   });
   final int quietUsed;
   final int quietRemainingSeconds;
+  final int waitingAlarms;
   final DateTime? snoozedUntil;
   bool get isSnoozed => snoozedUntil != null;
   final Alarm alarm;
@@ -417,6 +453,7 @@ class RingingAlarm {
       firedAt: parseTimestamp(json['firedAt']) ?? DateTime.now(),
       quietUsed: intValue(json['quietUsed'], 0),
       quietRemainingSeconds: intValue(json['quietRemainingSeconds'], 0),
+      waitingAlarms: intValue(json['waitingAlarms'], 0),
       snoozedUntil: json['state'] == 'snoozed'
           ? parseNextTimestamp(json['nextAt'])
           : null,

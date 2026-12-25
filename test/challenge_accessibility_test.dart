@@ -149,11 +149,69 @@ void main() {
         }
         await tester.pump(
           Duration(
-            milliseconds: difficulty == ChallengeDifficulty.hard ? 2500 : 1800,
+            milliseconds: difficulty == ChallengeDifficulty.hard ? 2999 : 2499,
           ),
         );
+        expect(preview, findsOneWidget);
+        await tester.pump(const Duration(milliseconds: 1));
         expect(preview, findsNothing);
         expect(find.text('Повтори рисунок'), findsOneWidget);
+        final board = tester.getRect(
+          find.byKey(const ValueKey('memory-board')),
+        );
+        expect(board, bounds);
+        for (
+          var i = 0;
+          i < (difficulty == ChallengeDifficulty.hard ? 25 : 36);
+          i++
+        ) {
+          final cell = find.byKey(ValueKey('memory-cell-$i'));
+          expect(tester.getSize(cell).shortestSide, greaterThanOrEqualTo(48));
+          expect(cell.hitTestable(), findsOneWidget);
+        }
+        expect(find.text('Посмотреть ещё раз'), findsNothing);
+        expect(find.text('Проблема с заданием').hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  for (final kind in [ChallengeKind.memory, ChallengeKind.sequence]) {
+    testWidgets(
+      'wide ${kind.name} keeps the whole grid and emergency on screen',
+      (tester) async {
+        tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 22);
+        tester.view.padding = tester.view.viewPadding;
+        addTearDown(tester.view.reset);
+        await showChallenge(
+          tester,
+          kind: kind,
+          difficulty: ChallengeDifficulty.extreme,
+          width: 740,
+          height: 360,
+          textScale: 1.5,
+          onEmergencyExit: () {},
+        );
+        final memory = kind == ChallengeKind.memory;
+        if (memory) {
+          final preview = tester.getRect(
+            find.byKey(const ValueKey('complete-memory-preview')),
+          );
+          await tester.pump(const Duration(milliseconds: 2500));
+          expect(
+            tester.getRect(find.byKey(const ValueKey('memory-board'))),
+            preview,
+          );
+        }
+        for (var i = 0; i < (memory ? 36 : 25); i++) {
+          final cell = find.byKey(
+            ValueKey(memory ? 'memory-cell-$i' : 'sequence-number-${i + 1}'),
+          );
+          expect(tester.getSize(cell).shortestSide, greaterThanOrEqualTo(48));
+          expect(cell.hitTestable(), findsOneWidget);
+        }
+        expect(find.text('Проблема с заданием').hitTestable(), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
       },

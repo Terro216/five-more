@@ -84,6 +84,34 @@ Future<void> _tap(WidgetTester tester, Finder finder) async {
 final _save = find.byKey(const ValueKey('save-alarm'));
 
 void main() {
+  testWidgets(
+    'Back on a new alarm preserves an inactive draft and clears invalid QR explicitly',
+    (tester) async {
+      final gateway = FakeAlarmGateway();
+      final controller = AlarmController(
+        gateway: gateway,
+        storage: MemoryAlarmStorage(),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize(startPolling: false);
+      await _openEditor(tester, controller);
+      await _tap(tester, find.text('Один раз'));
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(controller.alarms.single.enabled, isFalse);
+      expect(gateway.scheduleCalls.single.enabled, isFalse);
+      await _openEditor(tester, controller);
+      await _tap(tester, find.text('С заданием'));
+      await _tap(tester, find.byKey(const ValueKey('challenge-kind-qr')));
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('discard-editor')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlarmEditor), findsNothing);
+      expect(gateway.scheduleCalls, hasLength(1));
+    },
+  );
+
   testWidgets('new alarm saves a normal ring with no title or protections', (
     tester,
   ) async {

@@ -34,8 +34,20 @@ class _FailingSnoozeGateway extends FakeAlarmGateway {
   bool reject = true;
 
   @override
-  Future<AlarmResult> snooze(String id, {int? minutes}) async {
-    if (!reject) return super.snooze(id);
+  Future<AlarmResult> snooze(
+    String id, {
+    required String occurrenceId,
+    required int generation,
+    int? minutes,
+  }) async {
+    if (!reject) {
+      return super.snooze(
+        id,
+        occurrenceId: occurrenceId,
+        generation: generation,
+        minutes: minutes,
+      );
+    }
     snoozeCalls.add(id);
     return AlarmResult(
       ok: false,

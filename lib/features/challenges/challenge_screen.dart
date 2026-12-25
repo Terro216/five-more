@@ -11,7 +11,9 @@ import '../../l10n/strings.dart';
 import '../../services/phrase_library.dart';
 import '../../widgets/emergency_stop.dart';
 import 'challenge_models.dart';
+import 'flag_models.dart';
 import 'flag_task.dart';
+import 'nfc_task.dart';
 import 'physical_tasks.dart';
 
 /// An offline challenge flow. The host owns alarm playback and dismissal.
@@ -25,7 +27,9 @@ class ChallengeScreen extends StatefulWidget {
     this.practice = false,
     this.order = const [],
     this.qrValue = '',
+    this.nfcDigest = '',
     this.alarmAction,
+    this.waitingAlarms = 0,
     this.progressIdentity,
   });
 
@@ -36,8 +40,24 @@ class ChallengeScreen extends StatefulWidget {
   final bool practice;
   final List<ChallengeKind> order;
   final String qrValue;
+  final String nfcDigest;
   final Widget? alarmAction;
+  final int waitingAlarms;
   final String? progressIdentity;
+
+  static Future<void> clearProgress(String identity) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final key = 'five_more.challenge.v2.$identity';
+      if (prefs.containsKey(key)) await prefs.remove(key);
+      final previous = prefs.getString('five_more.challenge.v1');
+      if (previous != null && jsonDecode(previous)['identity'] == identity) {
+        await prefs.remove('five_more.challenge.v1');
+      }
+    } catch (_) {
+      // Cleanup must never prevent an already confirmed dismissal.
+    }
+  }
 
   @override
   State<ChallengeScreen> createState() => _ChallengeScreenState();
@@ -57,13 +77,14 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   Future<void> _progressQueue = Future.value();
   Future<void> _persistProgress() {
     if (widget.progressIdentity == null) return Future.value();
+    final identity = widget.progressIdentity!;
     final snapshot = jsonEncode({
       'identity': widget.progressIdentity,
       'session': _session.toJson(),
     });
     final pending = _progressQueue.then((_) async {
       final saved = await (await SharedPreferences.getInstance()).setString(
-        'five_more.challenge.v1',
+        'five_more.challenge.v2.$identity',
         snapshot,
       );
       if (!saved) throw StateError('Challenge progress not saved');
@@ -75,9 +96,13 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   Future<void> _restoreProgress() async {
     try {
       await _progressQueue;
-      final raw = (await SharedPreferences.getInstance()).getString(
-        'five_more.challenge.v1',
-      );
+      final prefs = await SharedPreferences.getInstance();
+      if (!mounted) return;
+      final raw =
+          prefs.getString(
+            'five_more.challenge.v2.${widget.progressIdentity}',
+          ) ??
+          prefs.getString('five_more.challenge.v1');
       if (!mounted) return;
       if (raw != null) {
         final saved = jsonDecode(raw) as Map<String, dynamic>;
@@ -106,6 +131,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
         setState(() {
           _restoringProgress = false;
           _progressError = appStrings.challengeProgressRestoreError;
+          _prepareRound();
         });
       }
     }
@@ -114,7 +140,11 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   late ChallengeKind _activeKind;
   MathQuestion? _math;
   MemoryPattern? _memory;
+  late FlagQuestion _flag;
+  bool _reviewFlag = false;
   StroopQuestion? _stroop;
+  final _stroopPrompt = GlobalKey();
+  late final _stroopRounds = extremeStroopRounds(_random);
   SequenceBoard? _sequence;
   MirrorTextQuestion? _mirror;
   CaptchaQuestion? _captcha;
@@ -148,10 +178,12 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       random: _random,
       order: widget.order,
     );
-    _prepareRound();
     if (widget.progressIdentity != null) {
+      _activeKind = _session.currentKind;
       _restoringProgress = true;
       unawaited(_restoreProgress());
+    } else {
+      _prepareRound();
     }
   }
 
@@ -193,6 +225,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     _transitioning = false;
     _selected.clear();
     _memoryMistake = false;
+    _reviewFlag = false;
     _sequenceCompleted = 0;
     _typedAnswer.clear();
     _activeKind = _session.currentKind;
@@ -207,9 +240,44 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
         _memory = generateMemoryPattern(_random, widget.difficulty);
         _startPreview();
       case ChallengeKind.stroop:
-        _stroop = generateStroopQuestion(_random, widget.difficulty);
+        _stroop = generateStroopQuestion(
+          _random,
+          widget.difficulty,
+          extremeButtons:
+              widget.kind == ChallengeKind.stroop &&
+                  widget.difficulty == ChallengeDifficulty.extreme
+              ? _stroopRounds[_session.completedSteps % _stroopRounds.length]
+              : null,
+        );
+        if (_hard && _roundSerial > 1) {
+          // On a single-column layout the last few buttons are a screen
+          // away from the rule. Reveal it only when the next question opens.
+          final round = _roundSerial;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            final prompt = _stroopPrompt.currentContext;
+            if (!mounted || prompt == null || round != _roundSerial) return;
+            Scrollable.ensureVisible(
+              prompt,
+              alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 180),
+              curve: Curves.easeOut,
+            );
+          });
+        }
       case ChallengeKind.sequence:
-        _sequence = generateSequenceBoard(_random, widget.difficulty);
+        final round = _session.rounds
+            .take(_session.completedSteps)
+            .where((kind) => kind == ChallengeKind.sequence)
+            .length;
+        _sequence = generateSequenceBoard(
+          _random,
+          widget.difficulty,
+          round: round,
+        );
+      case ChallengeKind.flags:
+        _flag = _session.flags.draw(_random);
       case ChallengeKind.mirror:
         _mirror = PhraseLibrary.instance.next(
           _random,
@@ -222,10 +290,10 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
           widget.difficulty,
           previous: _captcha?.code,
         );
+      case ChallengeKind.nfc:
       case ChallengeKind.qr:
       case ChallengeKind.shake:
       case ChallengeKind.maze:
-      case ChallengeKind.flags:
         break;
       case ChallengeKind.mixed:
         throw StateError('A mixed session contains concrete task types');
@@ -257,14 +325,9 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
           round != _roundSerial) {
         return;
       }
-      _previewTimer = Timer(
-        Duration(
-          milliseconds: [5000, 4000, 2500, 1800][widget.difficulty.index],
-        ),
-        () {
-          if (mounted) setState(() => _showPattern = false);
-        },
-      );
+      _previewTimer = Timer(_memory!.previewDuration, () {
+        if (mounted) setState(() => _showPattern = false);
+      });
     });
   }
 
@@ -278,7 +341,13 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     if (!correct) {
       setState(() {
         _session.submitIncorrect();
-        _prepareRound();
+        if (widget.practice && _activeKind == ChallengeKind.memory) {
+          _memoryMistake = true;
+        } else if (widget.practice && _activeKind == ChallengeKind.flags) {
+          _reviewFlag = true;
+        } else {
+          _prepareRound();
+        }
         _feedback = _session.completedSteps == 0
             ? appStrings.incorrectStartAgainAtTheFirstStage
             : appStrings.incorrectGoBackOneStage;
@@ -334,7 +403,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
         _transitioning ||
         _session.isComplete ||
         !identical(board, _sequence) ||
-        number <= _sequenceCompleted) {
+        board.solved(number, _sequenceCompleted)) {
       return;
     }
     if (!board.accepts(number, completedCount: _sequenceCompleted)) {
@@ -371,16 +440,121 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _challengeHeader() {
     final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final success = _feedbackCorrect && _feedback != null;
+    final waiting = widget.waitingAlarms > 0;
+    final success =
+        _feedbackCorrect && _feedback != null && (!waiting || _transitioning);
     final mistake = !_feedbackCorrect && _feedback != null;
     final greeting = widget.practice
         ? context.strings.testAlarmLabel
+        : waiting
+        ? context.strings.alarmsWaiting(widget.waitingAlarms)
         : context.strings.goodMorning;
-    final currentNumber = (_session.completedSteps + (_transitioning ? 0 : 1))
-        .clamp(1, _session.totalSteps);
+
+    if (!waiting &&
+        keyboardVisible &&
+        !widget.practice &&
+        widget.alarmAction == null) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 16, 16, 0),
+      child: Row(
+        children: [
+          if (!keyboardVisible || waiting) ...[
+            if (widget.alarmAction == null)
+              Icon(
+                success
+                    ? Icons.check_rounded
+                    : mistake
+                    ? Icons.replay_rounded
+                    : Icons.wb_twilight_rounded,
+                color: mistake ? Theme.of(context).colorScheme.error : _accent,
+              ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                excludeSemantics: true,
+                label: (success || mistake) ? _feedback : greeting,
+                child: IndexedStack(
+                  index: success
+                      ? 1
+                      : mistake
+                      ? (_session.completedSteps == 0 ? 2 : 3)
+                      : 0,
+                  alignment: AlignmentDirectional.centerStart,
+                  children: [
+                    Text(
+                      greeting,
+                      style: TextStyle(color: _muted, fontSize: 15),
+                    ),
+                    Text(
+                      context.strings.correctAnswerShort,
+                      style: TextStyle(color: _accent, fontSize: 15),
+                    ),
+                    for (final label in [
+                      context.strings.firstStageShort,
+                      context.strings.backOneStageShort,
+                    ])
+                      Text(
+                        label,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                          fontSize: 15,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ] else
+            const Spacer(),
+          if (widget.alarmAction != null) Flexible(child: widget.alarmAction!),
+          if (widget.practice)
+            IconButton(
+              tooltip: context.strings.leavePractice,
+              onPressed: () => Navigator.maybePop(context),
+              icon: Icon(Icons.close, color: _muted),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _emergencyBar() {
+    if (widget.practice || widget.onEmergencyExit == null) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: TextButton.icon(
+        onPressed: _confirmEmergencyExit,
+        style: TextButton.styleFrom(
+          foregroundColor: _muted,
+          minimumSize: const Size(48, 48),
+        ),
+        icon: const Icon(Icons.volume_off_outlined, size: 18),
+        label: Text(context.strings.troubleWithTheChallenge),
+      ),
+    );
+  }
+
+  bool get _wideGrid {
+    if (_restoringProgress ||
+        _progressError != null ||
+        (_activeKind != ChallengeKind.memory &&
+            _activeKind != ChallengeKind.sequence)) {
+      return false;
+    }
+    final size = MediaQuery.sizeOf(context);
+    return size.width >= 600 && size.height < 550;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currentNumber = _currentNumber;
     return PopScope(
       canPop: widget.practice,
       child: Scaffold(
@@ -388,181 +562,98 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
         body: SafeArea(
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 520),
-              child: Column(
-                children: [
-                  if (!keyboardVisible ||
-                      widget.practice ||
-                      widget.alarmAction != null)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 16, 16, 0),
-                      child: Row(
-                        children: [
-                          if (!keyboardVisible) ...[
-                            if (widget.alarmAction == null)
-                              Icon(
-                                success
-                                    ? Icons.check_rounded
-                                    : mistake
-                                    ? Icons.replay_rounded
-                                    : Icons.wb_twilight_rounded,
-                                color: mistake
-                                    ? Theme.of(context).colorScheme.error
-                                    : _accent,
-                              ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Semantics(
-                                liveRegion: true,
-                                excludeSemantics: true,
-                                label: _feedback ?? greeting,
-                                child: IndexedStack(
-                                  index: success
-                                      ? 1
-                                      : mistake
-                                      ? (_session.completedSteps == 0 ? 2 : 3)
-                                      : 0,
-                                  alignment: AlignmentDirectional.centerStart,
-                                  children: [
-                                    Text(
-                                      greeting,
-                                      style: TextStyle(
-                                        color: _muted,
-                                        fontSize: 15,
-                                      ),
-                                    ),
-                                    Text(
-                                      context.strings.correctAnswerShort,
-                                      style: TextStyle(
-                                        color: _accent,
-                                        fontSize: 15,
-                                      ),
-                                    ),
-                                    for (final label in [
-                                      context.strings.firstStageShort,
-                                      context.strings.backOneStageShort,
-                                    ])
-                                      Text(
-                                        label,
-                                        style: TextStyle(
-                                          color: Theme.of(context)
-                                              .colorScheme
-                                              .error,
-                                          fontSize: 15,
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ] else
-                            const Spacer(),
-                          if (widget.alarmAction != null)
-                            Flexible(child: widget.alarmAction!),
-                          if (widget.practice)
-                            IconButton(
-                              tooltip: context.strings.leavePractice,
-                              onPressed: () => Navigator.maybePop(context),
-                              icon: Icon(Icons.close, color: _muted),
-                            ),
-                        ],
-                      ),
-                    ),
-                  if (_restoringProgress) const LinearProgressIndicator(),
-                  if (_progressError != null)
-                    Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Text(_progressError!),
-                    ),
-                  Expanded(
-                    child: IgnorePointer(
-                      ignoring: _restoringProgress,
-                      child:
-                          _activeKind == ChallengeKind.memory &&
-                              _showPattern &&
-                              _hard
-                          ? _memoryPreview()
-                          : SingleChildScrollView(
-                              padding: const EdgeInsets.fromLTRB(
-                                24,
-                                28,
-                                24,
-                                24,
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Wrap(
-                                    alignment: WrapAlignment.spaceBetween,
+              constraints: BoxConstraints(maxWidth: _wideGrid ? 880 : 520),
+              child: _wideGrid
+                  ? _buildTask()
+                  : Column(
+                      children: [
+                        _challengeHeader(),
+                        if (_restoringProgress) const LinearProgressIndicator(),
+                        if (_progressError != null)
+                          Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Text(_progressError!),
+                          ),
+                        Expanded(
+                          child: _restoringProgress
+                              ? const SizedBox.shrink()
+                              : _activeKind == ChallengeKind.memory ||
+                                    _activeKind == ChallengeKind.sequence ||
+                                    _activeKind == ChallengeKind.flags
+                              ? IgnorePointer(
+                                  ignoring: _transitioning,
+                                  child: _buildTask(),
+                                )
+                              : SingleChildScrollView(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    24,
+                                    28,
+                                    24,
+                                    24,
+                                  ),
+                                  child: Column(
                                     crossAxisAlignment:
-                                        WrapCrossAlignment.center,
-                                    spacing: 12,
-                                    runSpacing: 8,
+                                        CrossAxisAlignment.stretch,
                                     children: [
-                                      Text(
-                                        widget.kind.label,
-                                        style: TextStyle(
-                                          color: _text,
-                                          fontSize:
-                                              MediaQuery.textScalerOf(context)
-                                                      .scale(1) >
-                                                  1.3
-                                              ? 26
-                                              : 34,
-                                          height: 1.1,
-                                          fontWeight: FontWeight.w700,
+                                      Wrap(
+                                        alignment: WrapAlignment.spaceBetween,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        spacing: 12,
+                                        runSpacing: 8,
+                                        children: [
+                                          Text(
+                                            widget.kind.label,
+                                            style: TextStyle(
+                                              color: _text,
+                                              fontSize:
+                                                  MediaQuery.textScalerOf(
+                                                        context,
+                                                      ).scale(1) >
+                                                      1.3
+                                                  ? 26
+                                                  : 34,
+                                              height: 1.1,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                          Text(
+                                            '$currentNumber / ${_session.totalSteps}',
+                                            style: TextStyle(
+                                              color: _accent,
+                                              fontSize: 18,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 18),
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(8),
+                                        child: LinearProgressIndicator(
+                                          value: _session.progress,
+                                          minHeight: 5,
+                                          color: _accent,
+                                          backgroundColor: _surface,
+                                          semanticsLabel: context.strings
+                                              .challengeProgress(
+                                                _session.completedSteps,
+                                                _session.totalSteps,
+                                              ),
                                         ),
                                       ),
-                                      Text(
-                                        '$currentNumber / ${_session.totalSteps}',
-                                        style: TextStyle(
-                                          color: _accent,
-                                          fontSize: 18,
-                                          fontWeight: FontWeight.w600,
-                                        ),
+                                      const SizedBox(height: 30),
+                                      IgnorePointer(
+                                        ignoring: _transitioning,
+                                        child: _buildTask(),
                                       ),
                                     ],
                                   ),
-                                  const SizedBox(height: 18),
-                                  ClipRRect(
-                                    borderRadius: BorderRadius.circular(8),
-                                    child: LinearProgressIndicator(
-                                      value: _session.progress,
-                                      minHeight: 5,
-                                      color: _accent,
-                                      backgroundColor: _surface,
-                                      semanticsLabel: context.strings
-                                          .challengeProgress(
-                                            _session.completedSteps,
-                                            _session.totalSteps,
-                                          ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 30),
-                                  IgnorePointer(
-                                    ignoring: _transitioning,
-                                    child: _buildTask(),
-                                  ),
-                                ],
-                              ),
-                            ),
-                    ),
-                  ),
-                  if (!widget.practice && widget.onEmergencyExit != null)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      child: TextButton.icon(
-                        onPressed: _confirmEmergencyExit,
-                        style: TextButton.styleFrom(
-                          foregroundColor: _muted,
-                          minimumSize: const Size(48, 48),
+                                ),
                         ),
-                        icon: const Icon(Icons.volume_off_outlined, size: 18),
-                        label: Text(context.strings.troubleWithTheChallenge),
-                      ),
+                        _emergencyBar(),
+                      ],
                     ),
-                ],
-              ),
             ),
           ),
         ),
@@ -577,8 +668,19 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     ChallengeKind.sequence => _buildSequence(),
     ChallengeKind.mirror => _buildTextTask(mirrored: true),
     ChallengeKind.captcha => _buildTextTask(mirrored: false),
+    ChallengeKind.nfc =>
+      widget.nfcDigest.isEmpty && !widget.practice
+          ? Text(context.strings.nfcNeeded)
+          : NfcTask(
+              key: ValueKey('nfc-$_roundSerial'),
+              expected: widget.nfcDigest.isEmpty ? null : widget.nfcDigest,
+              onMatched: (_) => _answer(true),
+              onMistake: () => _answer(false),
+            ),
     ChallengeKind.qr =>
-      widget.qrValue.isEmpty && _practiceQr == null
+      widget.qrValue.isEmpty && !widget.practice
+          ? Text(context.strings.registerAQrCodeFirst)
+          : widget.qrValue.isEmpty && _practiceQr == null
           ? QrTask(
               key: ValueKey('qr-register-$_roundSerial'),
               onMatched: (code) => setState(() => _practiceQr = code),
@@ -603,8 +705,11 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     ),
     ChallengeKind.flags => FlagTask(
       key: ValueKey('flags-$_roundSerial'),
+      question: _flag,
+      progress: _stageProgress(),
       difficulty: widget.difficulty,
       onAnswer: _answer,
+      onReviewDone: _reviewFlag ? () => setState(_prepareRound) : null,
     ),
     ChallengeKind.mixed => const SizedBox.shrink(),
   };
@@ -828,7 +933,27 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
               FilteringTextInputFormatter.allow(RegExp(r'[-0-9]')),
               LengthLimitingTextInputFormatter(8),
             ],
-            decoration: InputDecoration(labelText: appStrings.answer),
+            decoration: InputDecoration(
+              labelText: appStrings.answer,
+              suffixIcon: widget.difficulty != ChallengeDifficulty.extreme
+                  ? null
+                  : IconButton(
+                      tooltip: appStrings.flipSign,
+                      icon: const Text('±', style: TextStyle(fontSize: 24)),
+                      onPressed: () {
+                        final old = _typedAnswer.text;
+                        final changed = old.startsWith('-')
+                            ? old.substring(1)
+                            : '-$old';
+                        _typedAnswer.value = TextEditingValue(
+                          text: changed,
+                          selection: TextSelection.collapsed(
+                            offset: changed.length,
+                          ),
+                        );
+                      },
+                    ),
+            ),
             textInputAction: TextInputAction.done,
             onSubmitted: (_) =>
                 _answer(int.tryParse(_typedAnswer.text) == question.answer),
@@ -909,245 +1034,375 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     );
   }
 
-  Widget _memoryPreview() {
-    final pattern = _memory!;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 12, 24, 16),
-      child: Column(
-        children: [
-          Text(
-            appStrings.rememberThePattern,
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 22, fontWeight: FontWeight.w600),
+  int get _currentNumber => (_session.completedSteps + (_transitioning ? 0 : 1))
+      .clamp(1, _session.totalSteps);
+
+  Widget _stageProgress() => Row(
+    children: [
+      Expanded(
+        child: LinearProgressIndicator(
+          value: _session.progress,
+          backgroundColor: _surface,
+          color: _accent,
+          borderRadius: BorderRadius.circular(4),
+          semanticsLabel: context.strings.challengeProgress(
+            _session.completedSteps,
+            _session.totalSteps,
           ),
-          Text(
-            appStrings.markedSquares(pattern.cells.length),
-            style: TextStyle(color: context.palette.muted),
+        ),
+      ),
+      const SizedBox(width: 12),
+      _stepLabel(),
+    ],
+  );
+
+  Widget _stepLabel() => Text(
+    '$_currentNumber / ${_session.totalSteps}',
+    style: TextStyle(color: _accent, fontWeight: FontWeight.w600),
+  );
+
+  // The prompt stays visible while the board scrolls. A timed preview must
+  // fit entirely, while interactive cells always keep a 48 dp hit target.
+  Widget _gridPanel({
+    required String title,
+    required String hint,
+    required int columns,
+    required int rows,
+    required IndexedWidgetBuilder cell,
+    Widget? actions,
+    bool preview = false,
+  }) {
+    final memory = _activeKind == ChallengeKind.memory;
+    final scaler = MediaQuery.textScalerOf(context);
+    final titleLine = SizedBox(
+      height: scaler.scale(20) * 1.25,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(title, style: Theme.of(context).textTheme.titleLarge),
+      ),
+    );
+    final status = Semantics(
+      liveRegion: true,
+      child: _memoryMistake
+          ? Text(hint, textAlign: TextAlign.center)
+          : SizedBox(
+              height: memory ? scaler.scale(14) * 1.5 : scaler.scale(20) * 1.25,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  hint,
+                  key: ValueKey(memory ? 'memory-status' : 'sequence-next'),
+                  textAlign: TextAlign.center,
+                  style: memory
+                      ? TextStyle(color: _muted)
+                      : Theme.of(context).textTheme.titleLarge
+                            ?.copyWith(color: _accent),
+                ),
+              ),
+            ),
+    );
+    final controls = actions == null
+        ? null
+        : Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+            child: actions,
+          );
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final landscape = _wideGrid;
+        final compact = memory && bounds.maxHeight < 540;
+        final heading = Padding(
+          padding: compact
+              ? const EdgeInsets.fromLTRB(12, 2, 12, 6)
+              : const EdgeInsets.fromLTRB(16, 8, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (compact)
+                Row(
+                  children: [
+                    Expanded(child: titleLine),
+                    const SizedBox(width: 8),
+                    _stepLabel(),
+                  ],
+                )
+              else ...[
+                _stageProgress(),
+                const SizedBox(height: 10),
+                if (!memory && _sequence!.order == SequenceOrder.oddThenEven)
+                  Text(
+                    title,
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.titleLarge,
+                  )
+                else
+                  titleLine,
+                const SizedBox(height: 4),
+              ],
+              status,
+            ],
           ),
-          const SizedBox(height: 12),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final size = min(constraints.maxWidth, constraints.maxHeight);
-                return Center(
-                  child: SizedBox.square(
-                    key: const ValueKey('complete-memory-preview'),
-                    dimension: size,
-                    child: GridView.builder(
-                      physics: const NeverScrollableScrollPhysics(),
-                      padding: EdgeInsets.zero,
-                      itemCount: pattern.cellCount,
-                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: pattern.side,
-                        crossAxisSpacing: 4,
-                        mainAxisSpacing: 4,
-                      ),
-                      itemBuilder: (context, index) => Semantics(
-                        label: context.strings.rowColumn(
-                          index ~/ pattern.side + 1,
-                          index % pattern.side + 1,
-                        ),
-                        selected: pattern.cells.contains(index),
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: pattern.cells.contains(index)
-                                ? context.palette.morning
-                                : context.palette.panel,
-                            borderRadius: BorderRadius.circular(10),
+        );
+        final gap = memory ? 4.0 : 8.0;
+        final minimum = columns * 48.0 + (columns - 1) * gap;
+        final board = LayoutBuilder(
+          builder: (context, space) {
+            final natural = min(360.0, max(minimum, space.maxWidth - 48));
+            final available = min(
+              natural,
+              min(space.maxHeight, space.maxWidth),
+            );
+            final size = preview ? available : max(minimum, available);
+            final grid = SizedBox(
+              key: ValueKey(
+                preview
+                    ? 'complete-memory-preview'
+                    : memory
+                    ? 'memory-board'
+                    : 'sequence-board',
+              ),
+              width: size,
+              child: GridView.builder(
+                padding: EdgeInsets.zero,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: columns * rows,
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: columns,
+                  mainAxisSpacing: gap,
+                  crossAxisSpacing: gap,
+                ),
+                itemBuilder: cell,
+              ),
+            );
+            return SingleChildScrollView(
+              key: ValueKey((_roundSerial, preview, _memoryMistake)),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: size > space.maxWidth
+                        ? SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: grid,
+                          )
+                        : grid,
+                  ),
+                  if (!landscape && controls != null) controls,
+                ],
+              ),
+            );
+          },
+        );
+        if (landscape) {
+          return Row(
+            children: [
+              Expanded(
+                child: Column(
+                  children: [
+                    _challengeHeader(),
+                    Expanded(
+                      child: Center(
+                        child: SingleChildScrollView(
+                          child: IgnorePointer(
+                            ignoring: _transitioning,
+                            child: Column(children: [heading, ?controls]),
                           ),
-                          child: pattern.cells.contains(index)
-                              ? Icon(
-                                  Icons.circle,
-                                  color: context.palette.ink,
-                                  size: 12,
-                                )
-                              : null,
                         ),
                       ),
                     ),
-                  ),
-                );
-              },
+                    _emergencyBar(),
+                  ],
+                ),
+              ),
+              SizedBox(
+                width: min(
+                  bounds.maxWidth * .54,
+                  max(minimum, min(bounds.maxHeight, 360)),
+                ),
+                child: Center(
+                  child: IgnorePointer(ignoring: _transitioning, child: board),
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
+          );
+        }
+        return Column(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: bounds.maxHeight * .42),
+              child: SingleChildScrollView(reverse: true, child: heading),
             ),
-          ),
-          const SizedBox(height: 12),
-          FilledButton(
-            onPressed: () {
-              _previewTimer?.cancel();
-              setState(() => _showPattern = false);
-            },
-            child: Text(appStrings.imReady, textAlign: TextAlign.center),
-          ),
-        ],
-      ),
+            Expanded(child: board),
+          ],
+        );
+      },
     );
   }
 
   Widget _buildMemory() {
     final pattern = _memory!;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (_memoryMistake)
-          Text(
-            appStrings.someSquaresDontMatchCompareYourAnswer,
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
-          ),
-        _instruction(
-          _memoryMistake
-              ? appStrings.reviewThePattern
-              : _showPattern
-              ? appStrings.rememberThePattern
-              : appStrings.repeatThePattern,
-          _memoryMistake
-              ? appStrings.memoryFeedbackLegend
-              : _showPattern
-              ? appStrings.thereAreMarkedSquares(pattern.cells.length)
-              : appStrings.ofSelected(_selected.length, pattern.cells.length),
-        ),
-        const SizedBox(height: 24),
-        LayoutBuilder(
-          builder: (context, constraints) => SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: SizedBox(
-              width: max(
-                min(360.0, constraints.maxWidth),
-                pattern.side * 48.0 + (pattern.side - 1) * 6.0,
-              ),
-              child: GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: pattern.cellCount,
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: pattern.side,
-                  mainAxisSpacing: 6,
-                  crossAxisSpacing: 6,
+    final s = context.strings;
+    return _gridPanel(
+      columns: pattern.side,
+      rows: pattern.side,
+      preview: _showPattern,
+      title: _memoryMistake
+          ? s.reviewThePattern
+          : _showPattern
+          ? s.rememberThePattern
+          : s.repeatThePattern,
+      hint: _memoryMistake
+          ? s.someSquaresDontMatchCompareYourAnswer
+          : _showPattern
+          ? s.markedSquares(pattern.cells.length)
+          : s.ofSelected(_selected.length, pattern.cells.length),
+      cell: (context, index) {
+        final target = pattern.cells.contains(index);
+        final selected = _selected.contains(index);
+        final marked = _showPattern ? target : selected;
+        final missed = _memoryMistake && target && !selected;
+        final wrong = _memoryMistake && selected && !target;
+        final color = wrong
+            ? Theme.of(context).colorScheme.error
+            : marked || missed
+            ? _accent
+            : _surface;
+        final radius = BorderRadius.circular(12);
+        void toggle() => setState(() {
+          _feedback = null;
+          if (!_selected.remove(index) &&
+              _selected.length < pattern.cells.length) {
+            _selected.add(index);
+          }
+        });
+        final enabled = !_showPattern && !_memoryMistake;
+        final icon = marked || missed
+            ? FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Icon(
+                  wrong
+                      ? Icons.close
+                      : missed
+                      ? Icons.radio_button_unchecked
+                      : _showPattern
+                      ? Icons.circle
+                      : Icons.check_rounded,
+                  color: wrong
+                      ? Theme.of(context).colorScheme.onError
+                      : _background,
+                  size: _showPattern ? 14 : 28,
                 ),
-                itemBuilder: (context, index) {
-                  final marked = _showPattern
-                      ? pattern.cells.contains(index)
-                      : _selected.contains(index);
-                  final missed =
-                      _memoryMistake &&
-                      pattern.cells.contains(index) &&
-                      !_selected.contains(index);
-                  final wrong =
-                      _memoryMistake &&
-                      _selected.contains(index) &&
-                      !pattern.cells.contains(index);
-                  return Semantics(
-                    button: !_showPattern && !_memoryMistake,
-                    selected: marked,
-                    label: context.strings.memoryCellFeedback(
-                      index ~/ pattern.side + 1,
-                      index % pattern.side + 1,
-                      missed
-                          ? context.strings.missed
-                          : wrong
-                          ? context.strings.extraSquare
-                          : '',
-                    ),
-                    child: Material(
-                      color: wrong
-                          ? Theme.of(context).colorScheme.error
-                          : marked || missed
-                          ? _accent
-                          : _surface,
-                      borderRadius: BorderRadius.circular(16),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(16),
-                        onTap: _showPattern || _memoryMistake
-                            ? null
-                            : () => setState(() {
-                                _feedback = null;
-                                if (!_selected.remove(index) &&
-                                    _selected.length < pattern.cells.length) {
-                                  _selected.add(index);
-                                }
-                              }),
-                        child: marked || missed
-                            ? Icon(
-                                wrong
-                                    ? Icons.close
-                                    : missed
-                                    ? Icons.radio_button_unchecked
-                                    : _showPattern
-                                    ? Icons.circle
-                                    : Icons.check_rounded,
-                                color: _background,
-                                size: _showPattern ? 16 : 30,
-                              )
-                            : const SizedBox.expand(),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
+              )
+            : null;
+        return Semantics(
+          key: ValueKey('memory-cell-$index'),
+          button: enabled,
+          selected: marked,
+          label: s.memoryCellFeedback(
+            index ~/ pattern.side + 1,
+            index % pattern.side + 1,
+            missed
+                ? s.missed
+                : wrong
+                ? s.extraSquare
+                : '',
           ),
-        ),
-        const SizedBox(height: 20),
-        _answerButton(
-          label: _memoryMistake
-              ? appStrings.tryAgain
-              : _showPattern
-              ? appStrings.imReady
-              : appStrings.check,
-          accent: true,
-          onPressed: _memoryMistake
-              ? () => setState(_prepareRound)
-              : _showPattern
-              ? () {
-                  _previewTimer?.cancel();
-                  setState(() => _showPattern = false);
-                }
-              : _selected.length == pattern.cells.length
-              ? () {
-                  if (widget.practice && !pattern.accepts(_selected)) {
-                    setState(() {
-                      _session.submitIncorrect();
-                      _memoryMistake = true;
-                      _feedback =
-                          appStrings.someSquaresDontMatchCompareYourAnswer;
-                      _feedbackCorrect = false;
-                    });
-                  } else {
-                    _answer(pattern.accepts(_selected));
+          child: _showPattern
+              ? DecoratedBox(
+                  decoration: BoxDecoration(color: color, borderRadius: radius),
+                  child: Center(child: icon),
+                )
+              : Material(
+                  color: color,
+                  borderRadius: radius,
+                  child: InkWell(
+                    borderRadius: radius,
+                    onTap: enabled ? toggle : null,
+                    child: Center(child: icon),
+                  ),
+                ),
+        );
+      },
+      actions: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_memoryMistake) ...[
+            Text(
+              s.memoryFeedbackLegend,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: _muted),
+            ),
+            const SizedBox(height: 12),
+          ],
+          FilledButton(
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(48, 50),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            ),
+            onPressed: _memoryMistake
+                ? () => setState(_prepareRound)
+                : _showPattern
+                ? () {
+                    _previewTimer?.cancel();
+                    setState(() => _showPattern = false);
                   }
-                }
-              : null,
-        ),
-        if (!_showPattern && !_memoryMistake && (!_hard || widget.practice))
-          TextButton(
-            onPressed: () => setState(_startPreview),
-            style: TextButton.styleFrom(
-              foregroundColor: _muted,
-              minimumSize: const Size(48, 48),
+                : _selected.length == pattern.cells.length
+                ? () {
+                    if (identical(pattern, _memory) &&
+                        !_memoryMistake &&
+                        !_showPattern) {
+                      _answer(pattern.accepts(_selected));
+                    }
+                  }
+                : null,
+            child: Text(
+              _memoryMistake
+                  ? s.tryAgain
+                  : _showPattern
+                  ? s.imReady
+                  : s.check,
+              textAlign: TextAlign.center,
             ),
-            child: Text(appStrings.showAgain),
           ),
-      ],
+          if (!_showPattern && !_memoryMistake && (!_hard || widget.practice))
+            TextButton(
+              onPressed: () => setState(_startPreview),
+              style: TextButton.styleFrom(
+                foregroundColor: _muted,
+                minimumSize: const Size(48, 48),
+              ),
+              child: Text(s.showAgain),
+            ),
+        ],
+      ),
     );
   }
 
   Widget _buildStroop() {
     final question = _stroop!;
     final readWord = question.target == StroopTarget.word;
+    final extreme = widget.difficulty == ChallengeDifficulty.extreme;
     final compact = MediaQuery.sizeOf(context).height < 680;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (_hard)
           IndexedStack(
-            index: readWord ? 1 : 0,
+            key: _stroopPrompt,
+            index: (question.byInk ? 2 : 0) + (readWord ? 1 : 0),
             alignment: Alignment.center,
             children: [
-              for (final prompt in [
-                appStrings.whatColorIsTheText,
-                appStrings.whatWordIsWritten,
+              for (final cue in [
+                appStrings.chooseByButtonLabel,
+                if (extreme) appStrings.chooseByButtonInk,
               ])
-                _instruction(prompt, appStrings.chooseByButtonLabel),
+                for (final prompt in [
+                  appStrings.whatColorIsTheText,
+                  appStrings.whatWordIsWritten,
+                ])
+                  _instruction(prompt, cue),
             ],
           )
         else
@@ -1237,9 +1492,15 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
                     ),
                     child: _answerButton(
                       label: choice.name.label,
+                      semanticsLabel: question.byInk
+                          ? appStrings.theWordIsTheInkIsChoose(
+                              choice.name.label,
+                              choice.ink.label,
+                            )
+                          : null,
                       labelColor: _hard ? _inkColor(choice.ink) : null,
                       swatch: _hard ? null : _inkColor(choice.ink),
-                      onPressed: () => _answer(question.accepts(choice.name)),
+                      onPressed: () => _answer(question.accepts(choice)),
                     ),
                   ),
               ],
@@ -1252,95 +1513,60 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
 
   Widget _buildSequence() {
     final board = _sequence!;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _instruction(
-          appStrings.tapInOrder,
-          appStrings.from1ToFindTheNextNumber(board.cellCount),
-        ),
-        const SizedBox(height: 16),
-        Semantics(
-          liveRegion: true,
-          child: Text(
-            _sequenceCompleted == board.cellCount
-                ? appStrings.allNumbersFound
-                : appStrings.next(_sequenceCompleted + 1),
-            key: const ValueKey('sequence-next'),
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: _accent,
-              fontSize: 19,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
-        const SizedBox(height: 20),
-        Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 360),
-            child: GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              itemCount: board.cellCount,
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: board.columns,
-                mainAxisSpacing: 10,
-                crossAxisSpacing: 10,
-              ),
-              itemBuilder: (context, index) {
-                final number = board.numbers[index];
-                final completed = number <= _sequenceCompleted;
-                final enabled = !completed && !_transitioning && !_finished;
-                void tap() => _tapSequence(board, number);
-                return Semantics(
-                  key: ValueKey('sequence-number-$number'),
-                  button: true,
-                  selected: completed,
-                  enabled: enabled,
-                  label: context.strings.number(number),
-                  value: completed
-                      ? context.strings.selected
-                      : context.strings.notSelected,
-                  excludeSemantics: true,
-                  onTap: enabled ? tap : null,
-                  child: Material(
-                    color: completed ? _accent : _surface,
-                    borderRadius: BorderRadius.circular(16),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(16),
-                      onTap: enabled ? tap : null,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          Text(
+    final s = context.strings;
+    return _gridPanel(
+      columns: board.columns,
+      rows: board.cellCount ~/ board.columns,
+      title: switch (board.order) {
+        SequenceOrder.ascending => s.sequenceUp(board.cellCount),
+        SequenceOrder.descending => s.sequenceDown(board.cellCount),
+        SequenceOrder.oddThenEven => s.sequenceOddFirst,
+      },
+      hint: _sequenceCompleted == board.cellCount
+          ? s.allNumbersFound
+          : s.next(board.targets[_sequenceCompleted]),
+      cell: (context, index) {
+        final number = board.numbers[index];
+        final completed = board.solved(number, _sequenceCompleted);
+        final enabled = !completed && !_transitioning && !_finished;
+        void tap() => _tapSequence(board, number);
+        return Semantics(
+          key: ValueKey('sequence-number-$number'),
+          button: true,
+          selected: completed,
+          enabled: enabled,
+          label: s.number(number),
+          value: completed ? s.selected : s.notSelected,
+          excludeSemantics: true,
+          onTap: enabled ? tap : null,
+          child: Material(
+            color: completed ? _accent.withValues(alpha: .14) : _surface,
+            borderRadius: BorderRadius.circular(12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: enabled ? tap : null,
+              child: Center(
+                child: completed
+                    ? Icon(Icons.check_rounded, color: _accent)
+                    : Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
                             '$number',
                             style: TextStyle(
-                              color: completed ? _background : _text,
+                              color: _text,
                               fontSize: 26,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
-                          if (completed)
-                            Positioned(
-                              top: 6,
-                              right: 6,
-                              child: Icon(
-                                Icons.check_rounded,
-                                color: _background,
-                                size: 14,
-                              ),
-                            ),
-                        ],
+                        ),
                       ),
-                    ),
-                  ),
-                );
-              },
+              ),
             ),
           ),
-        ),
-      ],
+        );
+      },
     );
   }
 
@@ -1355,6 +1581,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
 
   Widget _answerButton({
     required String label,
+    String? semanticsLabel,
     required VoidCallback? onPressed,
     Color? swatch,
     Color? labelColor,
@@ -1383,7 +1610,13 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
           ),
           const SizedBox(width: 12),
         ],
-        Flexible(child: Text(label, textAlign: TextAlign.center)),
+        Flexible(
+          child: Text(
+            label,
+            semanticsLabel: semanticsLabel,
+            textAlign: TextAlign.center,
+          ),
+        ),
       ],
     ),
   );

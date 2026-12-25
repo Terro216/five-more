@@ -8,7 +8,7 @@ import '../../app/theme.dart';
 import '../../l10n/strings.dart';
 import '../../models/alarm.dart';
 import '../../models/sleep_session.dart';
-import '../../services/appearance_settings.dart';
+import '../settings/settings_screen.dart';
 import '../../services/native_extras.dart';
 import '../../services/sleep_journal.dart';
 import '../../services/sync_service.dart';
@@ -20,7 +20,6 @@ import '../history/history_view.dart';
 import '../sleep/bedtime_screen.dart';
 import '../sleep/sleep_review.dart';
 import '../sleep/sleep_reviews.dart';
-import '../sync/sync_screen.dart';
 import 'alarm_editor.dart';
 import 'alarm_schedule_notice.dart';
 import 'device_check_screen.dart';
@@ -35,10 +34,26 @@ class AlarmHome extends StatefulWidget {
 
 class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
   final _journal = SleepJournal();
+  Timer? _homeClock;
+  void _updateClock() {
+    _homeClock?.cancel();
+    if (_tab != 0) return;
+    final now = controller.now;
+    _homeClock = Timer(
+      Duration(milliseconds: 60000 - now.second * 1000 - now.millisecond),
+      () {
+        if (!mounted || _tab != 0) return;
+        setState(() {});
+        _updateClock();
+      },
+    );
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _updateClock();
     _journal.addListener(_journalChanged);
     SyncService.instance.addListener(_syncChanged);
     unawaited(_journal.load());
@@ -58,7 +73,12 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_checkBedtimeOpen());
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_checkBedtimeOpen());
+      _updateClock();
+    } else {
+      _homeClock?.cancel();
+    }
   }
 
   Future<void> _checkBedtimeOpen() async {
@@ -74,6 +94,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
     NativeExtras.channel.setMethodCallHandler(null);
     _journal.removeListener(_journalChanged);
     SyncService.instance.removeListener(_syncChanged);
+    _homeClock?.cancel();
     _journal.dispose();
     super.dispose();
   }
@@ -132,11 +153,34 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
     ).lastOrNull;
     final event = session?.lastEvent;
     if (!_journal.ready ||
-        session == null ||
+        controller.snoozedAlarms.any(
+          (a) => !a.alarm.id.startsWith('preview:'),
+        )) {
+      return _reviewArchive();
+    }
+    if (session == null ||
         event == null ||
         session.occurrences.any(_journal.reported) ||
         controller.now.difference(event.at) > const Duration(hours: 18)) {
-      return _reviewArchive();
+      final today = controller.now;
+      final reviewed =
+          DateUtils.isSameDay(event?.at, today) ||
+          _journal.entries.any((e) => DateUtils.isSameDay(e.wokeAt, today));
+      return Wrap(
+        alignment: WrapAlignment.center,
+        spacing: 8,
+        children: [
+          if (!reviewed)
+            TextButton.icon(
+              key: const ValueKey('rate-sleep-without-alarm'),
+              icon: const Icon(Icons.bedtime_outlined),
+              label: Text(appStrings.howDidYouSleep),
+              onPressed: () =>
+                  openSleepWithoutAlarm(context, _journal, controller),
+            ),
+          _reviewArchive(),
+        ],
+      );
     }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 20),
@@ -337,47 +381,19 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
         ),
         actions: [
           IconButton(
-            key: const ValueKey('toggle-theme'),
-            tooltip: Theme.of(context).brightness == Brightness.dark
-                ? context.strings.lightTheme
-                : context.strings.darkTheme,
-            icon: Icon(
-              Theme.of(context).brightness == Brightness.dark
-                  ? Icons.light_mode_outlined
-                  : Icons.dark_mode_outlined,
-            ),
+            key: const ValueKey('open-settings'),
+            tooltip: context.strings.settingsTitle,
+            icon: const Icon(Icons.settings_outlined),
             onPressed: () async {
-              try {
-                await AppearanceSettings.instance.toggle();
-              } catch (_) {
-                if (mounted) {
-                  _message(appStrings.themeSaveError);
-                }
-              }
-            },
-          ),
-          IconButton(
-            tooltip: context.strings.phoneCheck,
-            onPressed: () => _checkDevice(),
-            icon: const Icon(Icons.phonelink_ring_outlined),
-          ),
-          IconButton(
-            tooltip: context.strings.syncLabel,
-            icon: const Icon(Icons.cloud_outlined),
-            onPressed: () async {
-              await Navigator.push(
+              final evening = await Navigator.push<bool>(
                 context,
-                MaterialPageRoute<void>(
-                  builder: (_) => SyncScreen(sync: SyncService.instance),
+                MaterialPageRoute(
+                  builder: (_) =>
+                      SettingsScreen(controller: controller, journal: _journal),
                 ),
               );
-              await _journal.load();
+              if (evening == true && mounted) setState(() => _tab = 2);
             },
-          ),
-          IconButton(
-            tooltip: context.strings.about,
-            onPressed: _about,
-            icon: const Icon(Icons.info_outline_rounded),
           ),
           const SizedBox(width: 8),
         ],
@@ -395,7 +411,10 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
         children: [
           NavigationBar(
             selectedIndex: _tab,
-            onDestinationSelected: (index) => setState(() => _tab = index),
+            onDestinationSelected: (index) {
+              setState(() => _tab = index);
+              _updateClock();
+            },
             destinations: [
               NavigationDestination(
                 icon: Icon(Icons.alarm_outlined),
@@ -456,6 +475,15 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
 
   Widget _today() {
     final now = controller.now;
+    final current = controller.nextAlarm(now);
+    final snoozed =
+        controller.snoozedAlarms
+            .where(
+              (a) =>
+                  !a.alarm.id.startsWith('preview:') && a.snoozedUntil != null,
+            )
+            .toList()
+          ..sort((a, b) => a.snoozedUntil!.compareTo(b.snoozedUntil!));
     final todaySnoozes = controller.events
         .where(
           (event) =>
@@ -476,9 +504,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
             style: TextStyle(color: context.palette.muted, fontSize: 13),
           ),
           const SizedBox(height: 14),
-          for (final active in controller.snoozedAlarms.where(
-            (a) => !a.alarm.id.startsWith('preview:'),
-          ))
+          for (final active in snoozed)
             Padding(
               padding: const EdgeInsets.only(bottom: 16),
               child: ListTile(
@@ -486,23 +512,40 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
                 contentPadding: EdgeInsets.zero,
                 leading: const Icon(Icons.snooze_rounded),
                 title: Text(
-                  appStrings.alarmSnoozedUntil(
-                    clockLabel(TimeOfDay.fromDateTime(active.snoozedUntil!)),
+                  controller.isScheduled(active.alarm) &&
+                          active.snoozedUntil!.isAfter(now)
+                      ? appStrings.alarmSnoozedUntil(
+                          clockLabel(
+                            TimeOfDay.fromDateTime(active.snoozedUntil!),
+                          ),
+                        )
+                      : controller.scheduleError(active.alarm) ??
+                            appStrings.scheduleUnconfirmed,
+                  style: TextStyle(
+                    color: context.palette.morning,
+                    fontSize: 24,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-                subtitle: Text(appStrings.openAndDismissAlarm),
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (active.alarm.displayTitle.isNotEmpty)
+                      Text(active.alarm.displayTitle),
+                    Text(
+                      appStrings.minOfSnoozeTimeLeft(active.minutesRemaining),
+                    ),
+                    Text(appStrings.openAndDismissAlarm),
+                  ],
+                ),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => _openWake(active),
               ),
             ),
-          _HomeClock(
-            builder: () {
-              final current = controller.nextAlarm(controller.now);
-              return current == null
-                  ? _emptyCard()
-                  : _nextCard(current, controller.now);
-            },
-          ),
+          if (current != null && !snoozed.any((a) => a.alarm.id == current.id))
+            _nextCard(current, now)
+          else if (snoozed.isEmpty)
+            _emptyCard(),
           const SizedBox(height: 12),
           _deviceCard(),
           _morningReview(),
@@ -675,7 +718,9 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
         check?.pending != true) {
       return const SizedBox.shrink();
     }
-    final title = !device.supported
+    final title = !device.supported && device.error != null
+        ? appStrings.couldntCheckThisPhone
+        : !device.supported
         ? appStrings.previewMode
         : missingPermission
         ? appStrings.checkPhonePermissions
@@ -692,7 +737,9 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
         : check?.heard == false
         ? appStrings.youReportedTheAlarmWasSilent
         : appStrings.thisPhoneHasntBeenTested;
-    final text = !device.supported
+    final text = !device.supported && device.error != null
+        ? device.error!
+        : !device.supported
         ? appStrings.previewCapabilities
         : missingPermission
         ? appStrings.permissionsBeforeNextAlarm
@@ -833,7 +880,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
                                 style: TextStyle(
                                   fontSize: 36,
                                   fontWeight: FontWeight.w400,
-                                  color: alarm.enabled
+                                  color: controller.isScheduled(alarm)
                                       ? context.palette.foreground
                                       : context.palette.muted,
                                 ),
@@ -845,13 +892,13 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
                       Semantics(
                         label: appStrings.toggleAlarmAt(
                           alarm.timeLabel,
-                          alarm.enabled
+                          controller.isScheduled(alarm)
                               ? appStrings.turnOff
                               : appStrings.turnOn,
                         ),
                         child: Switch(
                           key: ValueKey('alarm-toggle-${alarm.id}'),
-                          value: alarm.enabled,
+                          value: controller.isScheduled(alarm),
                           onChanged:
                               controller.isAlarmBusy(alarm.id) ||
                                   !controller.device.supported
@@ -868,6 +915,57 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
                       fontSize: 13,
                     ),
                   ),
+                  if (controller.scheduleError(alarm) case final message?) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        message,
+                        style: TextStyle(color: context.palette.red),
+                      ),
+                    ),
+                    if (controller.device.supported &&
+                        controller.activeOccurrence(alarm.id) == null) ...[
+                      Text(
+                        context.strings.scheduleRecoveryNotice,
+                        style: TextStyle(color: context.palette.muted),
+                      ),
+                      TextButton(
+                        key: ValueKey('keep-off-${alarm.id}'),
+                        onPressed: controller.isAlarmBusy(alarm.id)
+                            ? null
+                            : () => _toggle(alarm, false),
+                        child: Text(context.strings.leaveOff),
+                      ),
+                    ],
+                  ],
+                  if (alarm.sound != 'system') ...[
+                    const SizedBox(height: 4),
+                    Row(
+                      key: ValueKey('alarm-sound-${alarm.id}'),
+                      children: [
+                        Icon(
+                          Icons.music_note_rounded,
+                          size: 15,
+                          color: context.palette.muted,
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            alarm.displaySound,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            semanticsLabel: appStrings.selectedAlarmSound(
+                              alarm.displaySound,
+                            ),
+                            style: TextStyle(
+                              color: context.palette.muted,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Wrap(
                     spacing: 12,
@@ -892,6 +990,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
                         ),
                       ),
                       if (alarm.requiresChallenge &&
+                          !alarm.fixedChallenge &&
                           alarm.escalateOnSnooze &&
                           alarm.snoozeBudget > 0)
                         Text(
@@ -951,29 +1050,41 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
       const SizedBox(height: 12),
       const PhraseSettings(),
       const SizedBox(height: 12),
-      ...ChallengeKind.values.map(
-        (kind) => ListTile(
-          key: ValueKey('practice-kind-${kind.name}'),
-          contentPadding: EdgeInsets.zero,
-          minVerticalPadding: 8,
-          leading: Icon(challengeIcon(kind), color: context.palette.morning),
-          title: Text(
-            kind.label,
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-          ),
-          subtitle: Text(
-            kind.description,
-            style: TextStyle(color: context.palette.muted, fontSize: 13),
-          ),
-          trailing: ExcludeSemantics(
-            child: Icon(
-              Icons.play_arrow_rounded,
-              color: context.palette.morning,
+      ...ChallengeKind.values
+          .where(
+            (k) =>
+                k != ChallengeKind.nfc ||
+                controller.device.platform == 'android',
+          )
+          .map(
+            (kind) => ListTile(
+              key: ValueKey('practice-kind-${kind.name}'),
+              contentPadding: EdgeInsets.zero,
+              minVerticalPadding: 8,
+              leading: Icon(
+                challengeIcon(kind),
+                color: context.palette.morning,
+              ),
+              title: Text(
+                kind.label,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              subtitle: Text(
+                kind.description,
+                style: TextStyle(color: context.palette.muted, fontSize: 13),
+              ),
+              trailing: ExcludeSemantics(
+                child: Icon(
+                  Icons.play_arrow_rounded,
+                  color: context.palette.morning,
+                ),
+              ),
+              onTap: () => _practice(kind),
             ),
           ),
-          onTap: () => _practice(kind),
-        ),
-      ),
       Padding(
         padding: EdgeInsets.only(top: 16),
         child: Text(
@@ -987,36 +1098,6 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
       ),
     ],
   );
-
-  Future<void> _about() async {
-    final version = NativeExtras.version();
-    await showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(context.strings.appName),
-        scrollable: true,
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            FutureBuilder<String>(
-              future: version,
-              builder: (context, snapshot) =>
-                  Text(context.strings.aboutDescription(snapshot.data ?? '…')),
-            ),
-            const SizedBox(height: 16),
-            _LanguageSetting(),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: Text(context.strings.gotIt),
-          ),
-        ],
-      ),
-    );
-  }
 }
 
 bool _sameDay(DateTime a, DateTime b) =>
@@ -1127,79 +1208,4 @@ class _InfoCard extends StatelessWidget {
       ],
     ),
   );
-}
-
-class _HomeClock extends StatefulWidget {
-  const _HomeClock({required this.builder});
-  final Widget Function() builder;
-  @override
-  State<_HomeClock> createState() => _HomeClockState();
-}
-
-class _HomeClockState extends State<_HomeClock> {
-  Timer? _timer;
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => widget.builder();
-}
-
-class _LanguageSetting extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    final language = AppLanguage.instance;
-    Future<void> change(Future<void> Function() action) async {
-      try {
-        await action();
-      } catch (_) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(context.strings.languageSaveError)),
-          );
-        }
-      }
-    }
-
-    if (language.usesIosSettings) {
-      return TextButton.icon(
-        icon: const Icon(Icons.language),
-        label: Text(context.strings.appLanguage),
-        onPressed: () => change(language.openIosSettings),
-      );
-    }
-    return ValueListenableBuilder(
-      valueListenable: language,
-      builder: (context, selected, _) => DropdownButtonFormField<String>(
-        key: ValueKey(selected),
-        initialValue: selected?.languageCode ?? '',
-        decoration: InputDecoration(labelText: context.strings.appLanguage),
-        isExpanded: true,
-        items: [
-          DropdownMenuItem(
-            value: '',
-            child: Text(context.strings.systemLanguage),
-          ),
-          const DropdownMenuItem(value: 'en', child: Text('English')),
-          const DropdownMenuItem(value: 'ru', child: Text('Русский')),
-        ],
-        onChanged: (code) => change(
-          () => language.select(
-            code == null || code.isEmpty ? null : Locale(code),
-          ),
-        ),
-      ),
-    );
-  }
 }

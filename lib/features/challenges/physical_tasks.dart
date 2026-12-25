@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -9,6 +11,18 @@ import 'package:sensors_plus/sensors_plus.dart';
 import '../../app/theme.dart';
 import '../../l10n/strings.dart';
 import 'challenge_models.dart';
+
+String qrFingerprint(String value) =>
+    'fm:sha256:${sha256.convert(utf8.encode(value))}';
+
+String? matchQrCode(Iterable<String> codes, String? expected) {
+  final values = codes.where((v) => v.isNotEmpty && v.length <= 2048).toSet();
+  if (expected == null) return values.length == 1 ? values.single : null;
+  final hashed = RegExp(r'^fm:sha256:[0-9a-f]{64}$').hasMatch(expected);
+  return values
+      .where((v) => (hashed ? qrFingerprint(v) : v) == expected)
+      .firstOrNull;
+}
 
 class QrTask extends StatefulWidget {
   const QrTask({
@@ -29,12 +43,18 @@ class _QrTaskState extends State<QrTask> with WidgetsBindingObserver {
     formats: [BarcodeFormat.qrCode],
     autoStart: false,
   );
-  bool _started = false, _done = false;
+  bool _started = false, _done = false, _visible = true, _foreground = true;
   String? _error;
+  Future<void> _cameraQueue = Future<void>.value();
+  bool get _canScan => mounted && _started && !_done && _visible && _foreground;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _foreground =
+        (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) ==
+        AppLifecycleState.resumed;
   }
 
   Future<void> _start() async {
@@ -42,50 +62,58 @@ class _QrTaskState extends State<QrTask> with WidgetsBindingObserver {
       _started = true;
       _error = null;
     });
-    // Wait until the platform view has mounted.
     await WidgetsBinding.instance.endOfFrame;
-    try {
-      await _camera.start();
-    } catch (_) {
-      if (mounted) {
-        setState(() => _error = appStrings.cameraPermissionHint);
-      }
+    if (_canScan) await _resume();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible = TickerMode.valuesOf(context).enabled;
+    if (!_visible && _started && !_done) {
+      _started = false;
+      unawaited(_stop());
     }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (!_started || _done) return;
-    if (state == AppLifecycleState.resumed) {
-      unawaited(_resume());
-    } else if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused) {
-      unawaited(_stop());
-    }
+    final wasActive = _foreground;
+    _foreground = state == AppLifecycleState.resumed;
+    if (!_visible || !_started || _done || wasActive == _foreground) return;
+    unawaited(_foreground ? _resume() : _stop());
   }
 
-  Future<void> _stop() async {
+  Future<void> _closeCamera() async {
     try {
       await _camera.stop();
     } catch (_) {
-      /* Camera can already be closed by the OS. */
+      // The OS may already have released it.
     }
   }
 
-  Future<void> _resume() async {
+  Future<void> _stop() =>
+      _cameraQueue = _cameraQueue.then((_) => _closeCamera());
+
+  Future<void> _resume() => _cameraQueue = _cameraQueue.then((_) async {
+    if (!_canScan) return;
     try {
       await _camera.start();
-    } catch (_) {
-      if (mounted) {
-        setState(() => _error = appStrings.couldntStartTheCameraTryAgain);
+      if (!_canScan) {
+        await _closeCamera();
+      } else if (_error != null) {
+        setState(() => _error = null);
       }
+    } catch (_) {
+      if (_canScan) setState(() => _error = appStrings.cameraPermissionHint);
     }
-  }
+  });
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(_camera.dispose());
+    _done = true;
+    unawaited(_stop().then((_) => _camera.dispose()).catchError((Object _) {}));
     super.dispose();
   }
 
@@ -124,14 +152,19 @@ class _QrTaskState extends State<QrTask> with WidgetsBindingObserver {
                 ),
               ),
               onDetect: (capture) {
-                if (_done) return;
-                final value = capture.barcodes
+                if (!_canScan) return;
+                final codes = capture.barcodes
                     .map((b) => b.rawValue)
                     .whereType<String>()
                     .where((v) => v.isNotEmpty && v.length <= 2048)
-                    .firstOrNull;
-                if (value == null) return;
-                if (widget.expected == null || value == widget.expected) {
+                    .toSet();
+                if (codes.isEmpty) return;
+                final value = matchQrCode(codes, widget.expected);
+                if (value == null && widget.expected == null) {
+                  setState(() => _error = context.strings.qrOneOnly);
+                  return;
+                }
+                if (value != null) {
                   _done = true;
                   unawaited(_stop());
                   widget.onMatched(value);
@@ -174,7 +207,11 @@ Future<String?> registerQr(BuildContext context) => Navigator.push<String>(
         padding:
             MediaQuery.paddingOf(context).copyWith(top: 0) +
             const EdgeInsets.all(24),
-        child: QrTask(onMatched: (code) => Navigator.pop(context, code)),
+        child: SingleChildScrollView(
+          child: QrTask(
+            onMatched: (code) => Navigator.pop(context, qrFingerprint(code)),
+          ),
+        ),
       ),
     ),
   ),
@@ -238,14 +275,34 @@ class _ShakeTaskState extends State<ShakeTask> with WidgetsBindingObserver {
   StreamSubscription<UserAccelerometerEvent>? _subscription;
   String? _error;
   bool _complete = false;
+  bool _visible = true, _foreground = true;
+  int _epoch = 0;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _start();
+    _foreground =
+        (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) ==
+        AppLifecycleState.resumed;
   }
 
-  void _start() {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible = TickerMode.valuesOf(context).enabled;
+    _updateSensor();
+  }
+
+  void _updateSensor() {
+    if (!_foreground || !_visible || _complete) {
+      _epoch++;
+      _clock.stop();
+      unawaited(_subscription?.cancel());
+      _subscription = null;
+      return;
+    }
+    if (_subscription != null) return;
+    final epoch = ++_epoch;
     if (kIsWeb) {
       _error = appStrings.shakeIsAvailableOnPhonesTheBrowser;
       return;
@@ -256,14 +313,17 @@ class _ShakeTaskState extends State<ShakeTask> with WidgetsBindingObserver {
           samplingPeriod: SensorInterval.gameInterval,
         ).listen(
           (event) {
-            if (!mounted || _complete) return;
+            if (!mounted || _complete || epoch != _epoch) return;
+            final before = _counter.count;
             final done = _counter.add(
               event.x,
               event.y,
               event.z,
               _clock.elapsed,
             );
-            setState(() {});
+            if (before != _counter.count || _error != null) {
+              setState(() => _error = null);
+            }
             if (done) {
               _complete = true;
               unawaited(_subscription?.cancel());
@@ -271,7 +331,7 @@ class _ShakeTaskState extends State<ShakeTask> with WidgetsBindingObserver {
             }
           },
           onError: (_) {
-            if (mounted) {
+            if (mounted && epoch == _epoch) {
               setState(
                 () => _error =
                     appStrings.motionSensorUnavailableYouCanUseEmergency,
@@ -283,11 +343,8 @@ class _ShakeTaskState extends State<ShakeTask> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _subscription?.resume();
-    } else {
-      _subscription?.pause();
-    }
+    _foreground = state == AppLifecycleState.resumed;
+    _updateSensor();
   }
 
   @override
@@ -427,19 +484,42 @@ class _MazeTaskState extends State<MazeTask> with WidgetsBindingObserver {
   Offset _tilt = Offset.zero, _neutral = Offset.zero;
   StreamSubscription<AccelerometerEvent>? _sensor;
   Timer? _timer;
-  bool _active = true, _done = false, _received = false;
+  bool _active = true, _done = false, _received = false, _visible = true;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible = TickerMode.valuesOf(context).enabled;
+    _updateMotion();
+  }
+
   String? _error;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _active =
+        (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) ==
+        AppLifecycleState.resumed;
+  }
+
+  void _updateMotion() {
+    if (!_visible || !_active || _done) {
+      _tilt = Offset.zero;
+      _maze.velocity = Offset.zero;
+      _timer?.cancel();
+      _timer = null;
+      unawaited(_sensor?.cancel());
+      _sensor = null;
+      return;
+    }
+    if (_timer != null) return;
     if (!kIsWeb) {
       _sensor =
           accelerometerEventStream(
             samplingPeriod: SensorInterval.gameInterval,
           ).listen(
             (e) {
-              if (!_active) return;
+              if (!_active || !_visible) return;
               final value = Offset(-e.x, e.y);
               if (!_received) {
                 _neutral = value;
@@ -457,7 +537,11 @@ class _MazeTaskState extends State<MazeTask> with WidgetsBindingObserver {
           );
     }
     _timer = Timer.periodic(const Duration(milliseconds: 20), (_) {
-      if (!mounted || !_active || _done) return;
+      if (!mounted || !_active || !_visible || _done) return;
+      if (_tilt.distanceSquared < .0001 &&
+          _maze.velocity.distanceSquared < .0001) {
+        return;
+      }
       final result = _maze.step(_tilt, .02);
       setState(() {});
       if (result == 1) {
@@ -471,10 +555,7 @@ class _MazeTaskState extends State<MazeTask> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _active = state == AppLifecycleState.resumed;
-    if (!_active) {
-      _tilt = Offset.zero;
-      _maze.velocity = Offset.zero;
-    }
+    _updateMotion();
   }
 
   @override

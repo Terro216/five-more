@@ -26,6 +26,7 @@ abstract class AlarmStorage {
 
 class LocalAlarmStorage implements AlarmStorage {
   static const _key = 'five_more.state.v1';
+  Map<String, String?> _storedEvents = {};
 
   @override
   Future<List<AlarmEvent>> eventsBetween(DateTime from, DateTime until) async {
@@ -46,14 +47,16 @@ class LocalAlarmStorage implements AlarmStorage {
     if (usesSqlite) {
       final db = LocalDatabase.instance;
       final state = await db.setting('alarm_state') ?? {};
+      final events = (await db.records(
+        'event',
+        limit: 500,
+      )).reversed.map(AlarmEvent.fromJson).toList();
+      _storedEvents = {for (final e in events) e.eventId: e.exitKind};
       return AlarmSnapshot(
         alarms: (state['alarms'] as List? ?? [])
             .map((e) => Alarm.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(),
-        events: (await db.records(
-          'event',
-          limit: 500,
-        )).reversed.map(AlarmEvent.fromJson).toList(),
+        events: events,
         deviceCheck: DeviceAlarmCheck.tryFromJson(state['deviceCheck']),
       );
     }
@@ -77,10 +80,22 @@ class LocalAlarmStorage implements AlarmStorage {
   @override
   Future<void> save(AlarmSnapshot snapshot) async {
     if (usesSqlite) {
+      // Only a successful transaction advances the known IDs. On failure
+      // include the whole unsaved delta in the next attempt, before native ack.
+      final ids = {for (final e in snapshot.events) e.eventId: e.exitKind};
+      final pending = snapshot.events
+          .where(
+            (e) =>
+                !_storedEvents.containsKey(e.eventId) ||
+                (e.exitKind != null && _storedEvents[e.eventId] == null),
+          )
+          .map((e) => {...e.toJson(), 'exitKind': ?e.exitKind})
+          .toList();
       await LocalDatabase.instance.saveAlarmState({
         'alarms': snapshot.alarms.map((a) => a.toJson()).toList(),
         'deviceCheck': snapshot.deviceCheck?.toJson(),
-      }, snapshot.events.map((e) => e.toJson()));
+      }, pending);
+      _storedEvents = ids;
       return;
     }
     final prefs = await SharedPreferences.getInstance();

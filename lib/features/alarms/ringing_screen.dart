@@ -64,6 +64,7 @@ class _RingingScreenState extends State<RingingScreen> {
       _finishing = true;
       _error = null;
     });
+    final progress = widget.ringing;
     final result = await widget.controller.dismiss(
       emergency: emergency,
       alarmId: widget.ringing.alarm.id,
@@ -71,6 +72,13 @@ class _RingingScreenState extends State<RingingScreen> {
       generation: widget.ringing.snoozesUsed,
       disableAlarm: widget.disableAlarm,
     );
+    if (result.ok) {
+      unawaited(
+        ChallengeScreen.clearProgress(
+          '${progress.occurrenceId}:${progress.snoozesUsed}',
+        ),
+      );
+    }
     if (mounted && result.ok && widget.allowBack) {
       Navigator.of(context).pop();
       return;
@@ -122,11 +130,20 @@ class _RingingScreenState extends State<RingingScreen> {
       _finishing = true;
       _error = null;
     });
+    final progress = widget.ringing;
     final result = await widget.controller.snooze(
       alarmId: widget.ringing.alarm.id,
       occurrenceId: widget.ringing.occurrenceId,
+      generation: widget.ringing.snoozesUsed,
       minutes: _snoozeEditing ? _chosenMinutes : null,
     );
+    if (result.ok) {
+      unawaited(
+        ChallengeScreen.clearProgress(
+          '${progress.occurrenceId}:${progress.snoozesUsed}',
+        ),
+      );
+    }
     if (mounted && !result.ok) {
       setState(() {
         _finishing = false;
@@ -192,7 +209,9 @@ class _RingingScreenState extends State<RingingScreen> {
             difficulty: ringing.challengeDifficulty,
             order: ringing.alarm.mixOrder,
             qrValue: ringing.alarm.qrValue,
+            nfcDigest: ringing.alarm.nfcDigest,
             alarmAction: _quietButton(ringing),
+            waitingAlarms: ringing.waitingAlarms,
             progressIdentity: '${ringing.occurrenceId}:${ringing.snoozesUsed}',
             onComplete: () {
               _completedOccurrenceId = ringing.occurrenceId;
@@ -299,7 +318,12 @@ class _RingingScreenState extends State<RingingScreen> {
                       return Column(
                         children: [
                           Expanded(child: Center(child: summary)),
-                          actions,
+                          ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxHeight: constraints.maxHeight * .94,
+                            ),
+                            child: SingleChildScrollView(child: actions),
+                          ),
                         ],
                       );
                     },
@@ -313,10 +337,31 @@ class _RingingScreenState extends State<RingingScreen> {
     ),
   );
 
+  bool _verifiedSnooze(RingingAlarm r) =>
+      widget.controller.isScheduled(r.alarm) &&
+      r.snoozedUntil?.isAfter(widget.controller.now) == true;
+
   Widget _ringSummary(RingingAlarm ringing, {required bool compact}) => Column(
     mainAxisSize: MainAxisSize.min,
     children: [
-      if (!compact || ringing.alarm.id.startsWith('preview:')) ...[
+      if (_warningInSummary() &&
+          !ringing.isSnoozed &&
+          ringing.minutesRemaining > 0 &&
+          _getsHarder(ringing)) ...[
+        _warning(ringing),
+        const SizedBox(height: 8),
+      ],
+      if (ringing.waitingAlarms > 0) ...[
+        Semantics(
+          liveRegion: true,
+          child: Text(
+            appStrings.alarmsWaiting(ringing.waitingAlarms),
+            textAlign: TextAlign.center,
+            style: TextStyle(color: context.palette.morning, fontSize: 16),
+          ),
+        ),
+        const SizedBox(height: 8),
+      ] else if (!compact || ringing.alarm.id.startsWith('preview:')) ...[
         if (!compact)
           Icon(
             Icons.wb_twilight_rounded,
@@ -336,7 +381,13 @@ class _RingingScreenState extends State<RingingScreen> {
       FittedBox(
         fit: BoxFit.scaleDown,
         child: Text(
-          clockLabel(TimeOfDay.fromDateTime(widget.controller.now)),
+          clockLabel(
+            TimeOfDay.fromDateTime(
+              _verifiedSnooze(ringing)
+                  ? ringing.snoozedUntil!
+                  : widget.controller.now,
+            ),
+          ),
           style: TextStyle(
             fontSize: compact ? 72 : 96,
             fontWeight: FontWeight.w300,
@@ -348,9 +399,11 @@ class _RingingScreenState extends State<RingingScreen> {
       if (ringing.isSnoozed) ...[
         const SizedBox(height: 12),
         Text(
-          appStrings.snoozedUntil(
-            clockLabel(TimeOfDay.fromDateTime(ringing.snoozedUntil!)),
-          ),
+          _verifiedSnooze(ringing)
+              ? appStrings.snoozedUntil(
+                  clockLabel(TimeOfDay.fromDateTime(ringing.snoozedUntil!)),
+                )
+              : appStrings.scheduleUnconfirmed,
           key: const ValueKey('snoozed-until'),
           textAlign: TextAlign.center,
         ),
@@ -396,7 +449,7 @@ class _RingingScreenState extends State<RingingScreen> {
           ),
       ],
       const SizedBox(height: 6),
-      if (ringing.alarm.requiresChallenge)
+      if (ringing.alarm.requiresChallenge && !ringing.alarm.fixedChallenge)
         Text(
           _challengeLevel(ringing),
           key: const ValueKey('ringing-challenge-level'),
@@ -413,22 +466,87 @@ class _RingingScreenState extends State<RingingScreen> {
           style: TextStyle(color: context.palette.muted, fontSize: 14),
         ),
       ],
-      if (ringing.alarm.requiresChallenge &&
-          ringing.minutesRemaining > 0 &&
-          ringing.alarm.escalateOnSnooze &&
-          ringing.alarm.difficultyForSnoozes(ringing.snoozesUsed + 1) !=
-              ringing.challengeDifficulty) ...[
-        const SizedBox(height: 8),
-        Text(
-          appStrings.difficultyAfterSnooze(
-            ringing.alarm.difficultyForSnoozes(ringing.snoozesUsed + 1).label,
-          ),
-          textAlign: TextAlign.center,
-          style: TextStyle(color: context.palette.muted, fontSize: 14),
-        ),
-      ],
     ],
   );
+
+  bool _warningInSummary() =>
+      !_snoozeEditing &&
+      (MediaQuery.sizeOf(context).height < 720 ||
+          MediaQuery.textScalerOf(context).scale(14) > 18);
+
+  bool _getsHarder(RingingAlarm r) =>
+      r.alarm.requiresChallenge &&
+      !r.alarm.fixedChallenge &&
+      r.alarm.escalateOnSnooze &&
+      r.alarm.difficultyForSnoozes(r.snoozesUsed + 1) != r.challengeDifficulty;
+
+  Widget _warning(RingingAlarm r) {
+    final level = r.alarm.difficultyForSnoozes(r.snoozesUsed + 1);
+    final accent = level.index >= ChallengeDifficulty.hard.index
+        ? context.palette.red
+        : context.palette.morning;
+    return Semantics(
+      key: const ValueKey('next-level-warning'),
+      label: appStrings.difficultyAfterSnooze(level.label),
+      excludeSemantics: true,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: context.palette.panel.withValues(alpha: .95),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: accent.withValues(alpha: .65)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                Icons.keyboard_double_arrow_up_rounded,
+                size: 32,
+                color: accent,
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        MediaQuery.textScalerOf(context).scale(14) > 22
+                            ? appStrings.nextLevelShort
+                            : appStrings.forceNextLevel,
+                        style: TextStyle(
+                          color: context.palette.foreground,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        level.label.toUpperCase(),
+                        key: const ValueKey('next-level-name'),
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: accent,
+                          fontSize: 22,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: .5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _ringActions(RingingAlarm ringing) => Column(
     mainAxisSize: MainAxisSize.min,
@@ -458,6 +576,10 @@ class _RingingScreenState extends State<RingingScreen> {
       ),
       if (!ringing.isSnoozed && ringing.minutesRemaining > 0) ...[
         const SizedBox(height: 10),
+        if (!_warningInSummary() && _getsHarder(ringing)) ...[
+          _warning(ringing),
+          const SizedBox(height: 8),
+        ],
         _snoozeControl(ringing),
       ],
     ],
@@ -523,12 +645,30 @@ class _RingingScreenState extends State<RingingScreen> {
     }
     final onPressed = _finishing || widget.controller.busy ? null : _snooze;
     if (!ringing.alarm.moveSnoozeButton) {
-      return OutlinedButton.icon(
-        key: const ValueKey('ringing-snooze'),
-        onLongPress: onPressed == null ? null : () => _editSnooze(ringing),
-        onPressed: onPressed,
-        icon: const Icon(Icons.snooze_rounded),
-        label: Text(_snoozeLabel(ringing), textAlign: TextAlign.center),
+      return Row(
+        children: [
+          Expanded(
+            child: OutlinedButton.icon(
+              key: const ValueKey('ringing-snooze'),
+              onLongPress: onPressed == null
+                  ? null
+                  : () => _editSnooze(ringing),
+              onPressed: onPressed,
+              icon: const Icon(Icons.snooze_rounded),
+              label: Text(_snoozeLabel(ringing), textAlign: TextAlign.center),
+            ),
+          ),
+          if (ringing.minutesRemaining > 1) ...[
+            const SizedBox(width: 8),
+            IconButton.outlined(
+              key: const ValueKey('edit-snooze-minutes'),
+              tooltip: context.strings.snoozeLengthChoice,
+              onPressed: onPressed == null ? null : () => _editSnooze(ringing),
+              icon: const Icon(Icons.tune_rounded),
+              style: IconButton.styleFrom(minimumSize: const Size(50, 50)),
+            ),
+          ],
+        ],
       );
     }
     final target = snoozeTileFor(ringing.occurrenceId, ringing.snoozesUsed);

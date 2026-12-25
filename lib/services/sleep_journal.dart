@@ -59,6 +59,7 @@ class SleepJournal extends ChangeNotifier {
   String? error;
   bool _disposed = false;
   int _remoteRevision = -1;
+  int _remoteNoteRevision = -1;
   void _notify() {
     if (!_disposed) notifyListeners();
   }
@@ -69,6 +70,7 @@ class SleepJournal extends ChangeNotifier {
       if (usesSqlite) {
         final db = LocalDatabase.instance;
         await _readReviews();
+        _remoteNoteRevision = db.remoteNoteRevision;
         data = {
           ...?await db.setting('journal'),
           'notes': await db.records('note'),
@@ -102,15 +104,16 @@ class SleepJournal extends ChangeNotifier {
         try {
           final nativeNotes = await NativeExtras.call<List>('listNotes') ?? [];
           final known = {for (final n in notes) n.file: n};
+          final deleted = usesSqlite
+              ? await LocalDatabase.instance.deletedIds('note')
+              : const <String>{};
           final recovered = <VoiceNote>[];
           for (final raw in nativeNotes.whereType<Map>()) {
             final note = VoiceNote.fromJson(Map<String, dynamic>.from(raw));
-            if (usesSqlite &&
-                await LocalDatabase.instance.isDeleted('note', note.file)) {
-              continue;
-            }
-            recovered.add(known[note.file] ?? note);
-            if (usesSqlite && !known.containsKey(note.file)) {
+            if (deleted.contains(note.file)) continue;
+            final previous = known.remove(note.file);
+            recovered.add(previous ?? note);
+            if (usesSqlite && previous == null) {
               await LocalDatabase.instance.put(
                 'note',
                 note.file,
@@ -120,12 +123,7 @@ class SleepJournal extends ChangeNotifier {
             }
           }
           // Remote notes may not have been downloaded to this device yet.
-          notes = [
-            ...recovered,
-            ...known.values.where(
-              (n) => !recovered.any((r) => r.file == n.file),
-            ),
-          ];
+          notes = [...recovered, ...known.values];
           notes.sort((a, b) => a.at.compareTo(b.at));
           final state = await NativeExtras.call<Map>('bedtimeState');
           if (state != null) {
@@ -141,6 +139,10 @@ class SleepJournal extends ChangeNotifier {
             error = appStrings.bedtimeVerificationError;
           }
         }
+      }
+      if (usesSqlite &&
+          _remoteNoteRevision != LocalDatabase.instance.remoteNoteRevision) {
+        await _readNotes();
       }
     } catch (_) {
       error = appStrings.sleepDiaryReadError;
@@ -169,14 +171,24 @@ class SleepJournal extends ChangeNotifier {
     _remoteRevision = revision;
   }
 
+  Future<void> _readNotes() async {
+    final db = LocalDatabase.instance;
+    final revision = db.remoteNoteRevision;
+    notes = (await db.records('note')).reversed
+        .map(VoiceNote.fromJson)
+        .toList();
+    _remoteNoteRevision = revision;
+  }
+
   Future<void> refreshSyncedReviews() async {
-    if (!usesSqlite ||
-        !ready ||
-        _remoteRevision == LocalDatabase.instance.remoteJournalRevision) {
-      return;
-    }
+    if (!usesSqlite || !ready) return;
+    final db = LocalDatabase.instance;
+    final reviewsChanged = _remoteRevision != db.remoteJournalRevision;
+    final notesChanged = _remoteNoteRevision != db.remoteNoteRevision;
+    if (!reviewsChanged && !notesChanged) return;
     try {
-      await _readReviews();
+      if (reviewsChanged) await _readReviews();
+      if (notesChanged) await _readNotes();
     } catch (_) {
       error = appStrings.sleepDiaryReadError;
     }
@@ -221,6 +233,7 @@ class SleepJournal extends ChangeNotifier {
     SleepEntry entry, {
     String? comment,
     Map<String, Object?>? firstEstimate,
+    SleepReviewBase? base,
   }) async {
     if (!ready) throw StateError(appStrings.sleepDiaryUnavailable);
     final id = entry.occurrenceId;
@@ -257,14 +270,42 @@ class SleepJournal extends ChangeNotifier {
           : entry.wokeAt.toLocal().timeZoneOffset.inMinutes,
     };
     final old = entries;
+    final wasSkipped = skipped.contains(id);
     try {
       if (usesSqlite) {
-        await LocalDatabase.instance.saveSleepReview(entry.toJson(), {
-          'timeZone': zone,
-          if (trimmed != null) 'comment': trimmed.isEmpty ? null : trimmed,
-          'estimate': ?firstEstimate,
-        });
+        final saved = await LocalDatabase.instance.saveSleepReview(
+          entry.toJson(),
+          {
+            'timeZone': zone,
+            if (trimmed != null) 'comment': trimmed.isEmpty ? null : trimmed,
+            'estimate': ?firstEstimate,
+          },
+          base: base,
+        );
+        if (base != null) {
+          // Use the committed result, including concurrently updated fields.
+          // Avoid re-reading every diary text after each individual edit.
+          entries = [
+            ...entries.where((e) => e.occurrenceId != id),
+            SleepEntry.fromJson(saved.entry),
+          ];
+          void update(Map<String, dynamic> values, String key) {
+            if (saved.details[key] == null) {
+              values.remove(id);
+            } else {
+              values[id] = saved.details[key];
+            }
+          }
+
+          update(comments, 'comment');
+          update(sleepEstimates, 'estimate');
+          update(sleepTimezones, 'timeZone');
+          skipped.remove(id);
+          _notify();
+          return;
+        }
       }
+      skipped.remove(id);
       if (trimmed != null) {
         if (trimmed.isEmpty) {
           comments.remove(id);
@@ -286,6 +327,7 @@ class SleepJournal extends ChangeNotifier {
     } catch (_) {
       if (usesSqlite) rethrow;
       entries = old;
+      if (wasSkipped) skipped.add(id);
       if (previousEstimate == null) sleepEstimates.remove(id);
       if (previousComment == null) {
         comments.remove(id);

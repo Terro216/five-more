@@ -119,30 +119,16 @@ void main() {
     expect(stats.wakeMinutes.single.value, 9);
   });
 
-  test('sleep insight requires repeated observations in competing ranges', () {
-    SleepEntry entry(int day, int hours, int score) {
-      final at = DateTime(2026, 10, day, 8);
-      return SleepEntry(
-        occurrenceId: '$day',
-        wokeAt: at,
-        bedAt: at.subtract(Duration(hours: hours)),
-        sleepQuality: score,
-        wakeQuality: score,
-      );
-    }
-
-    final entries = [
-      entry(1, 7, 2),
-      entry(2, 7, 3),
-      entry(3, 7, 2),
-      entry(4, 8, 5),
-      entry(5, 8, 4),
-      entry(6, 8, 5),
-      entry(7, 6, 1),
-    ];
-    expect(SleepInsight.fromEntries(entries.take(6).toList()), isNull);
-    expect(SleepInsight.fromEntries(entries)!.hours, 8);
-    expect(SleepInsight.fromEntries(entries)!.samples, 3);
+  test('missing or invalid diary scores stay unknown', () {
+    final entry = SleepEntry.fromJson({
+      'occurrenceId': 'legacy',
+      'wokeAt': 3600000,
+      'bedAt': 0,
+      'wakeQuality': 6,
+    });
+    expect(entry.sleepQuality, isNull);
+    expect(entry.wakeQuality, isNull);
+    expect(SleepEntry.rating(3), 3);
   });
 
   test('denied reminder is never saved as enabled', () async {

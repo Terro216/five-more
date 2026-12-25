@@ -2,6 +2,7 @@ import 'dart:math';
 
 import '../../l10n/strings.dart';
 import '../../models/quote_credit.dart';
+import 'flag_models.dart';
 
 /// Wake-up tasks contain no network, storage, or alarm dependencies.
 enum ChallengeKind {
@@ -12,6 +13,7 @@ enum ChallengeKind {
   mirror,
   captcha,
   qr,
+  nfc,
   shake,
   maze,
   flags,
@@ -27,6 +29,7 @@ extension ChallengeKindLabel on ChallengeKind {
     ChallengeKind.mirror => appStrings.mirrorText,
     ChallengeKind.captcha => appStrings.pictureCode,
     ChallengeKind.qr => appStrings.qrCode,
+    ChallengeKind.nfc => appStrings.nfcTag,
     ChallengeKind.shake => appStrings.shake,
     ChallengeKind.maze => appStrings.maze,
     ChallengeKind.flags => appStrings.flags,
@@ -41,6 +44,7 @@ extension ChallengeKindLabel on ChallengeKind {
     ChallengeKind.mirror => appStrings.mirrorChallengeDescription,
     ChallengeKind.captcha => appStrings.readAndEnterTheLettersAndNumbers,
     ChallengeKind.qr => appStrings.qrChallengeDescription,
+    ChallengeKind.nfc => appStrings.nfcDescription,
     ChallengeKind.shake => appStrings.wakeUpYourPhoneWithASeries,
     ChallengeKind.maze => appStrings.tiltYourPhoneToGuideTheBall,
     ChallengeKind.flags => appStrings.identifyTheCountryByItsFlag,
@@ -144,11 +148,15 @@ MathQuestion generateMathQuestion(
 }
 
 class MemoryPattern {
-  MemoryPattern({required this.side, required Set<int> cells})
-    : cells = Set.unmodifiable(cells);
+  MemoryPattern({
+    required this.side,
+    required Set<int> cells,
+    required this.previewDuration,
+  }) : cells = Set.unmodifiable(cells);
 
   final int side;
   final Set<int> cells;
+  final Duration previewDuration;
 
   int get cellCount => side * side;
 
@@ -161,31 +169,95 @@ MemoryPattern generateMemoryPattern(
   ChallengeDifficulty difficulty,
 ) {
   final side = [3, 4, 5, 6][difficulty.index];
-  final count = switch (difficulty) {
-    ChallengeDifficulty.easy => 3,
-    ChallengeDifficulty.medium => 5,
-    ChallengeDifficulty.hard => 10,
-    ChallengeDifficulty.extreme => 16,
+  final cells = List.generate(side * side, (index) => index)..shuffle(random);
+  final marked = switch (difficulty) {
+    ChallengeDifficulty.easy => cells.take(3).toSet(),
+    ChallengeDifficulty.medium => cells.take(5).toSet(),
+    ChallengeDifficulty.hard => _memoryGroups(random, side, cells, const [
+      4,
+      4,
+    ]),
+    ChallengeDifficulty.extreme => _memoryGroups(random, side, cells, const [
+      4,
+      4,
+      3,
+    ]),
   };
-  final candidates = List.generate(side * side, (index) => index)
-    ..shuffle(random);
-  return MemoryPattern(side: side, cells: candidates.take(count).toSet());
+  return MemoryPattern(
+    side: side,
+    cells: marked,
+    previewDuration: Duration(
+      milliseconds: [5000, 4000, 3000, 2500][difficulty.index],
+    ),
+  );
 }
+
+// Grow small shapes with a gap between them. Backtrack if the remaining
+// space cannot fit the next shape. A group never wraps to the next row.
+Set<int> _memoryGroups(
+  Random random,
+  int side,
+  List<int> cells,
+  List<int> sizes,
+) {
+  Iterable<int> neighbors(int cell) sync* {
+    if (cell >= side) yield cell - side;
+    if (cell < side * (side - 1)) yield cell + side;
+    if (cell % side != 0) yield cell - 1;
+    if (cell % side != side - 1) yield cell + 1;
+  }
+
+  final marked = <int>{};
+  bool place(int group) {
+    if (group == sizes.length) return true;
+    final blocked = {...marked, ...marked.expand(neighbors)};
+    for (final start in cells) {
+      if (blocked.contains(start)) continue;
+      final shape = {start};
+      while (shape.length < sizes[group]) {
+        final options = shape.expand(neighbors).toSet()
+          ..removeAll(blocked)
+          ..removeAll(shape);
+        if (options.isEmpty) break;
+        shape.add(options.elementAt(random.nextInt(options.length)));
+      }
+      if (shape.length != sizes[group]) continue;
+      marked.addAll(shape);
+      if (place(group + 1)) return true;
+      marked.removeAll(shape);
+    }
+    return false;
+  }
+
+  if (!place(0)) throw StateError('Memory groups do not fit');
+  return marked;
+}
+
+enum SequenceOrder { ascending, descending, oddThenEven }
 
 /// An immutable permutation of 1..cellCount, displayed in [columns] columns.
 class SequenceBoard {
-  SequenceBoard._({required this.columns, required List<int> numbers})
-    : numbers = List.unmodifiable(numbers);
+  SequenceBoard._({
+    required this.columns,
+    required List<int> numbers,
+    required this.order,
+    required this.targets,
+  }) : numbers = List.unmodifiable(numbers);
 
   final int columns;
   final List<int> numbers;
+  final SequenceOrder order;
+  final List<int> targets;
 
   int get cellCount => numbers.length;
 
+  bool solved(int number, int completed) =>
+      targets.take(completed).contains(number);
+
   SequenceBoard reshuffleRemaining(Random random, int completed) {
-    final remaining = numbers.where((n) => n > completed).toList()
-      ..shuffle(random);
-    final original = numbers.where((n) => n > completed).toList();
+    final solvedNumbers = targets.take(completed).toSet();
+    final original = numbers.where((n) => !solvedNumbers.contains(n)).toList();
+    final remaining = [...original]..shuffle(random);
     if (remaining.length > 1 &&
         remaining.indexed.every((e) => e.$2 == original[e.$1])) {
       remaining.add(remaining.removeAt(0));
@@ -193,8 +265,10 @@ class SequenceBoard {
     var next = 0;
     return SequenceBoard._(
       columns: columns,
+      order: order,
+      targets: targets,
       numbers: numbers
-          .map((n) => n <= completed ? n : remaining[next++])
+          .map((n) => solvedNumbers.contains(n) ? n : remaining[next++])
           .toList(),
     );
   }
@@ -202,22 +276,36 @@ class SequenceBoard {
   bool accepts(int candidate, {required int completedCount}) =>
       completedCount >= 0 &&
       completedCount < cellCount &&
-      candidate == completedCount + 1;
+      candidate == targets[completedCount];
 }
 
 SequenceBoard generateSequenceBoard(
   Random random,
-  ChallengeDifficulty difficulty,
-) {
+  ChallengeDifficulty difficulty, {
+  int round = 0,
+}) {
   final count = switch (difficulty) {
     ChallengeDifficulty.easy => 6,
     ChallengeDifficulty.medium => 9,
     ChallengeDifficulty.hard => 16,
     ChallengeDifficulty.extreme => 25,
   };
-  final numbers = List.generate(count, (index) => index + 1)..shuffle(random);
+  final order = difficulty == ChallengeDifficulty.extreme
+      ? SequenceOrder.values[round % SequenceOrder.values.length]
+      : SequenceOrder.ascending;
+  final ascending = List.generate(count, (index) => index + 1);
+  final targets = switch (order) {
+    SequenceOrder.ascending => ascending,
+    SequenceOrder.descending => ascending.reversed.toList(),
+    SequenceOrder.oddThenEven => [
+      ...ascending.where((n) => n.isOdd),
+      ...ascending.where((n) => n.isEven),
+    ],
+  };
+  final numbers = [...ascending]..shuffle(random);
   // Even an unlucky shuffle must leave a search task, not a sorted keypad.
-  if (numbers.indexed.every((entry) => entry.$2 == entry.$1 + 1)) {
+  if (numbers.indexed.every((e) => e.$2 == targets[e.$1]) ||
+      numbers.indexed.every((e) => e.$2 == e.$1 + 1)) {
     final first = numbers[0];
     numbers[0] = numbers[1];
     numbers[1] = first;
@@ -225,6 +313,8 @@ SequenceBoard generateSequenceBoard(
   return SequenceBoard._(
     columns: difficulty.index >= 2 ? difficulty.index + 2 : 3,
     numbers: numbers,
+    order: order,
+    targets: List.unmodifiable(targets),
   );
 }
 
@@ -241,6 +331,19 @@ enum ChallengeInk {
 }
 
 enum StroopTarget { ink, word }
+
+/// Only [byInk] scores the color of a button. Repeated colors always
+/// require reading the button labels, keeping the correct answer unique.
+enum StroopButtons { labels, pairs, monochrome, byInk }
+
+List<StroopButtons> extremeStroopRounds(Random random) => [
+  StroopButtons.labels,
+  StroopButtons.monochrome,
+  StroopButtons.pairs,
+  StroopButtons.pairs,
+  StroopButtons.byInk,
+  StroopButtons.byInk,
+]..shuffle(random);
 
 typedef StroopChoice = ({ChallengeInk name, ChallengeInk ink});
 
@@ -263,22 +366,27 @@ class StroopQuestion {
     required this.word,
     required this.ink,
     required this.target,
+    required this.buttons,
     required List<StroopChoice> choices,
   }) : choices = List.unmodifiable(choices);
 
   final ChallengeInk word;
   final ChallengeInk ink;
   final StroopTarget target;
+  final StroopButtons buttons;
   final List<StroopChoice> choices;
 
-  bool accepts(ChallengeInk candidate) =>
-      candidate == (target == StroopTarget.ink ? ink : word);
+  bool get byInk => buttons == StroopButtons.byInk;
+  bool accepts(StroopChoice choice) =>
+      (byInk ? choice.ink : choice.name) ==
+      (target == StroopTarget.ink ? ink : word);
 }
 
 StroopQuestion generateStroopQuestion(
   Random random,
-  ChallengeDifficulty difficulty,
-) {
+  ChallengeDifficulty difficulty, {
+  StroopButtons? extremeButtons,
+}) {
   final count = switch (difficulty) {
     ChallengeDifficulty.easy => 3,
     ChallengeDifficulty.medium => 4,
@@ -305,12 +413,39 @@ StroopQuestion generateStroopQuestion(
   final target = advanced && random.nextBool()
       ? StroopTarget.word
       : StroopTarget.ink;
-  final labelInks = choices.toList();
-  if (advanced) labelInks.shuffle(random);
+  final buttons = difficulty == ChallengeDifficulty.extreme
+      ? extremeButtons ?? extremeStroopRounds(random).first
+      : StroopButtons.labels;
+  final labelInks = switch (buttons) {
+    StroopButtons.monochrome => List.filled(
+      count,
+      random.nextBool() ? word : ink,
+    ),
+    StroopButtons.pairs => [
+      ...choices.take(4),
+      ...choices.take(4),
+    ]..shuffle(random),
+    StroopButtons.labels || StroopButtons.byInk => choices.toList(),
+  };
+  if (advanced &&
+      (buttons == StroopButtons.labels || buttons == StroopButtons.byInk)) {
+    labelInks.shuffle(random);
+    if (difficulty == ChallengeDifficulty.extreme) {
+      // Reading the correct name and following the correct color must
+      // lead to two different buttons when the response rule can change.
+      final index = choices.indexOf(target == StroopTarget.ink ? ink : word);
+      if (labelInks[index] == choices[index]) {
+        final other = (index + 1 + random.nextInt(count - 1)) % count;
+        labelInks[index] = labelInks[other];
+        labelInks[other] = choices[index];
+      }
+    }
+  }
   return StroopQuestion(
     word: word,
     ink: ink,
     target: target,
+    buttons: buttons,
     choices: [
       for (var i = 0; i < count; i++) (name: choices[i], ink: labelInks[i]),
     ],
@@ -457,6 +592,7 @@ class ChallengeSession {
     'rounds': rounds.map((r) => r.name).toList(),
     'completedSteps': completedSteps,
     'mistakes': mistakes,
+    if (rounds.contains(ChallengeKind.flags)) 'seenFlags': flags.history,
   };
 
   static ChallengeSession? restore(
@@ -495,12 +631,15 @@ class ChallengeSession {
       List.unmodifiable(rounds),
       completed,
       mistakes,
-    );
+    )..flags.restore(data['seenFlags']);
   }
 
   final ChallengeKind kind;
   final ChallengeDifficulty difficulty;
   final List<ChallengeKind> rounds;
+  late final flags = FlagDeck(
+    advanced: difficulty.index >= ChallengeDifficulty.hard.index,
+  );
   int _completedSteps = 0;
   int _mistakes = 0;
 
@@ -553,11 +692,13 @@ class ChallengeSession {
       ChallengeKind.math => difficulty.index + 2,
       ChallengeKind.memory => difficulty.index >= 2 ? difficulty.index + 1 : 2,
       ChallengeKind.stroop => difficulty.index + 3,
-      ChallengeKind.sequence =>
-        difficulty.index >= 2 ? difficulty.index + 1 : 2,
+      ChallengeKind.sequence => difficulty.index >= 2 ? 3 : 2,
       ChallengeKind.mirror => difficulty.index >= 2 ? difficulty.index + 1 : 2,
       ChallengeKind.captcha => difficulty.index >= 2 ? difficulty.index + 1 : 2,
-      ChallengeKind.qr || ChallengeKind.shake || ChallengeKind.maze => 1,
+      ChallengeKind.nfc ||
+      ChallengeKind.qr ||
+      ChallengeKind.shake ||
+      ChallengeKind.maze => 1,
       ChallengeKind.flags => 3 + difficulty.index * 2,
       ChallengeKind.mixed => throw StateError('Mixed rounds are handled above'),
     };

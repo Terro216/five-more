@@ -151,13 +151,22 @@ void main() {
       }
 
       await mount(first, SleepSession.fromEvents([first]).single);
-      expect(find.text('07:00'), findsOneWidget);
+      expect(find.text(appStrings.fromDismissal('07:00')), findsOneWidget);
+      expect(
+        tester
+            .widgetList<ChoiceChip>(find.byType(ChoiceChip))
+            .every((chip) => !chip.selected),
+        isTrue,
+      );
+      await tester.tap(find.widgetWithText(ChoiceChip, '4').first);
+      await tester.tap(find.widgetWithText(ChoiceChip, '2').last);
+      await tester.pumpAndSettle();
       gateway.pendingEvents.add(
         end('two', now.add(const Duration(minutes: 30))),
       );
       await controller.poll();
       await tester.pumpAndSettle();
-      expect(find.text('07:30'), findsOneWidget);
+      expect(find.text(appStrings.fromDismissal('07:30')), findsOneWidget);
       final save = find.text('Сохранить оценку');
       await tester.scrollUntilVisible(
         save,
@@ -188,8 +197,8 @@ void main() {
       );
       await controller.poll();
       await tester.pumpAndSettle();
-      expect(find.text('07:30'), findsOneWidget);
-      expect(find.text('07:50'), findsNothing);
+      expect(find.text(appStrings.fromDismissal('07:30')), findsOneWidget);
+      expect(find.text(appStrings.fromDismissal('07:50')), findsNothing);
     },
   );
   testWidgets('a later alarm keeps manually edited wake time', (tester) async {
@@ -234,7 +243,7 @@ void main() {
     await controller.poll();
     await tester.pumpAndSettle();
     expect(find.text('07:12'), findsOneWidget);
-    expect(find.text('07:30'), findsNothing);
+    expect(find.text(appStrings.fromDismissal('07:30')), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

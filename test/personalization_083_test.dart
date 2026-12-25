@@ -45,9 +45,10 @@ class _WakeGateway extends FakeAlarmGateway {
   bool failDismiss = false;
   bool failCancel = false;
   @override
-  Future<AlarmResult> cancel(String id) async => failCancel
+  Future<AlarmResult> cancel(String id, {bool remove = false}) async =>
+      failCancel
       ? const AlarmResult(ok: false, error: 'Сбой расписания.')
-      : super.cancel(id);
+      : super.cancel(id, remove: remove);
   @override
   Future<AlarmResult> dismiss(
     String id, {
@@ -459,7 +460,13 @@ void main() {
     'theme toggle changes all tabs and an open editor on a small phone',
     (tester) async {
       await _open(tester, FakeAlarmGateway(), width: 320, scale: 1.5);
+      await tester.tap(find.byKey(const ValueKey('open-settings')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('toggle-theme')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Светлая тема').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(BackButton));
       await tester.pumpAndSettle();
       expect(
         Theme.of(tester.element(find.byType(NavigationBar))).brightness,

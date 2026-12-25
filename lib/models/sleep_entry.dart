@@ -15,12 +15,13 @@ class SleepEntry {
   final String occurrenceId;
   final DateTime wokeAt;
   final DateTime bedAt;
-  final int sleepQuality;
-  final int wakeQuality;
+  final int? sleepQuality;
+  final int? wakeQuality;
   final List<String> occurrences;
   final String bedSource, wakeSource;
   final bool separate;
-  double get hours => wokeAt.difference(bedAt).inMinutes / 60;
+  double get hours =>
+      wokeAt.difference(bedAt).inMilliseconds / Duration.millisecondsPerHour;
   Map<String, Object?> toJson() => {
     'occurrenceId': occurrenceId,
     'wokeAt': wokeAt.millisecondsSinceEpoch,
@@ -32,12 +33,16 @@ class SleepEntry {
     'wakeSource': wakeSource,
     'separate': separate,
   };
+  // Legacy entries may lack one answer. A missing answer is not a 3/5.
+  static int? rating(Object? value) =>
+      value is int && value >= 1 && value <= 5 ? value : null;
+
   factory SleepEntry.fromJson(Map<String, dynamic> json) => SleepEntry(
     occurrenceId: json['occurrenceId'] as String,
     wokeAt: parseTimestamp(json['wokeAt'])!,
     bedAt: parseTimestamp(json['bedAt'])!,
-    sleepQuality: intValue(json['sleepQuality'], 3).clamp(1, 5),
-    wakeQuality: intValue(json['wakeQuality'], 3).clamp(1, 5),
+    sleepQuality: rating(json['sleepQuality']),
+    wakeQuality: rating(json['wakeQuality']),
     occurrences: (json['occurrences'] as List? ?? [])
         .whereType<String>()
         .toList(),
@@ -75,34 +80,4 @@ class VoiceNote {
     at: parseTimestamp(json['at'])!,
     seconds: intValue(json['seconds'], 0),
   );
-}
-
-/// Self-reported time in bed is not measured sleep or a medical prescription.
-class SleepInsight {
-  const SleepInsight(this.hours, this.samples, this.rating);
-  final double hours;
-  final int samples;
-  final double rating;
-  static SleepInsight? fromEntries(List<SleepEntry> entries) {
-    final bins = <int, List<SleepEntry>>{};
-    for (final entry in entries) {
-      if (entry.hours < 3 || entry.hours > 14) continue;
-      final bucket = (entry.hours * 2).round();
-      bins.putIfAbsent(bucket, () => []).add(entry);
-    }
-    final eligible = bins.entries.where((e) => e.value.length >= 3).toList();
-    if (entries.length < 7 || eligible.length < 2) return null;
-    double score(List<SleepEntry> values) =>
-        values.fold<double>(
-          0,
-          (sum, e) => sum + (e.sleepQuality + e.wakeQuality) / 2,
-        ) /
-        values.length;
-    eligible.sort((a, b) {
-      final order = score(b.value).compareTo(score(a.value));
-      return order == 0 ? b.value.length.compareTo(a.value.length) : order;
-    });
-    final best = eligible.first;
-    return SleepInsight(best.key / 2, best.value.length, score(best.value));
-  }
 }

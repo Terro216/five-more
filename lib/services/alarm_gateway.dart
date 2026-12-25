@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../l10n/strings.dart';
@@ -13,6 +14,7 @@ class AlarmDeviceStatus {
     this.fullScreenIntent = false,
     this.challengeEnforced = true,
     this.scheduledCount = 0,
+    this.scheduledIds,
     this.error,
     this.alarms = const [],
     this.batteryOptimized,
@@ -32,6 +34,9 @@ class AlarmDeviceStatus {
   final bool fullScreenIntent;
   final bool challengeEnforced;
   final int scheduledCount;
+  // Null for legacy/test gateways without a registration snapshot. An empty
+  // snapshot is authoritative, even if local preferences still say enabled.
+  final Set<String>? scheduledIds;
   final String? error;
   final List<Alarm> alarms;
   final bool? batteryOptimized;
@@ -43,6 +48,7 @@ class AlarmDeviceStatus {
   final bool? bootRecoverySupported;
   final String? recoveryError;
   bool get canSchedule => supported && exactAlarms && notifications;
+  bool get unavailable => !supported && error != null;
   bool get needsAttention =>
       supported &&
       (!exactAlarms ||
@@ -61,6 +67,15 @@ class AlarmDeviceStatus {
         fullScreenIntent: json['fullScreenIntent'] == true,
         challengeEnforced: json['challengeEnforced'] != false,
         scheduledCount: intValue(json['scheduledCount'], 0),
+        scheduledIds: {
+          for (final item
+              in (json['alarms'] as List? ?? const []).whereType<Map>())
+            if (item['id'] is String &&
+                item['enabled'] == true &&
+                item['scheduled'] != false &&
+                !(item['id'] as String).startsWith('preview:'))
+              item['id'] as String,
+        },
         activeTest: DeviceAlarmCheck.tryFromJson(json['activeTest']),
         deviceAdminActive: json['deviceAdminActive'] is bool
             ? json['deviceAdminActive'] as bool
@@ -109,6 +124,10 @@ String? alarmErrorMessage(String? error) => switch (error) {
   'invalid_schedule' => appStrings.checkTheTimeRepeatDaysAndSnooze,
   'sound_unavailable' => appStrings.soundUnavailable,
   'schedule_failed' => appStrings.schedulePermissionError,
+  'nfc_unsupported' => appStrings.nfcUnsupported,
+  'nfc_disabled' => appStrings.nfcDisabled,
+  'alarm_audio_error' => appStrings.alarmAudioError,
+  'alarm_history_pending' => appStrings.alarmHistoryPending,
   'emergency_state_not_saved' => appStrings.emergencyStateSaveError,
   _ => error,
 };
@@ -145,16 +164,21 @@ abstract class AlarmGateway {
   Future<void> requestPermissions({String? target});
   Future<AlarmResult> restoreAlarms();
   Future<AlarmResult> schedule(Alarm alarm);
-  Future<AlarmResult> cancel(String id);
+  Future<AlarmResult> cancel(String id, {bool remove = false});
   Future<AlarmResult> quiet(String id, String occurrenceId, int generation);
-  Future<AlarmResult> snooze(String id, {int? minutes});
+  Future<AlarmResult> snooze(
+    String id, {
+    required String occurrenceId,
+    required int generation,
+    int? minutes,
+  });
   Future<AlarmResult> dismiss(
     String id, {
     bool emergency = false,
     String? occurrenceId,
     int? generation,
   });
-  Future<AlarmResult> testAlarm(String id, {int delaySeconds = 5});
+  Future<AlarmResult> testAlarm(String id, {int delaySeconds = 20});
   Future<AlarmResult> cancelTestAlarm(String id);
   Future<RingingAlarm?> getRingingAlarm();
   Future<List<RingingAlarm>> getSnoozedAlarms();
@@ -178,13 +202,21 @@ class NativeAlarmGateway implements AlarmGateway {
 
   @override
   Future<AlarmDeviceStatus> status() async {
-    try {
-      return AlarmDeviceStatus.fromJson(await _map('status'));
-    } on MissingPluginException {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
       return const AlarmDeviceStatus();
-    } on PlatformException catch (error) {
-      return AlarmDeviceStatus(error: error.message ?? error.code);
     }
+    try {
+      final status = AlarmDeviceStatus.fromJson(await _map('status'));
+      if (status.supported) return status;
+    } catch (_) {
+      // Missing or malformed mobile replies must never enter web draft mode.
+    }
+    return AlarmDeviceStatus(
+      platform: defaultTargetPlatform.name,
+      error: appStrings.systemAlarmUnavailable,
+    );
   }
 
   @override
@@ -224,10 +256,20 @@ class NativeAlarmGateway implements AlarmGateway {
   @override
   Future<AlarmResult> restoreAlarms() => _action('restoreAlarms', {});
   @override
-  Future<AlarmResult> cancel(String id) => _action('cancel', {'id': id});
+  Future<AlarmResult> cancel(String id, {bool remove = false}) =>
+      _action('cancel', {'id': id, if (remove) 'remove': true});
   @override
-  Future<AlarmResult> snooze(String id, {int? minutes}) =>
-      _action('snooze', {'id': id, 'minutes': ?minutes});
+  Future<AlarmResult> snooze(
+    String id, {
+    required String occurrenceId,
+    required int generation,
+    int? minutes,
+  }) => _action('snooze', {
+    'id': id,
+    'occurrenceId': occurrenceId,
+    'generation': generation,
+    'minutes': ?minutes,
+  });
   @override
   Future<AlarmResult> dismiss(
     String id, {
@@ -241,7 +283,7 @@ class NativeAlarmGateway implements AlarmGateway {
     'generation': ?generation,
   });
   @override
-  Future<AlarmResult> testAlarm(String id, {int delaySeconds = 5}) =>
+  Future<AlarmResult> testAlarm(String id, {int delaySeconds = 20}) =>
       _action('testAlarm', {'id': id, 'delaySeconds': delaySeconds});
 
   @override
@@ -251,7 +293,10 @@ class NativeAlarmGateway implements AlarmGateway {
   @override
   Future<RingingAlarm?> getRingingAlarm() async {
     final result = await _channel.invokeMethod<Object?>('getRingingAlarm');
-    if (result is! Map) return null;
+    if (result == null) return null;
+    if (result is! Map || result['ok'] == false) {
+      throw const FormatException('Invalid active alarm response');
+    }
     final map = Map<String, dynamic>.from(result);
     if (map['state'] == 'snoozed' || map['state'] == 'dismissed') return null;
     return RingingAlarm.fromJson(map);
@@ -260,7 +305,7 @@ class NativeAlarmGateway implements AlarmGateway {
   @override
   Future<List<RingingAlarm>> getSnoozedAlarms() async {
     final result = await _channel.invokeMethod<Object?>('getSnoozedAlarms');
-    if (result is! List) return [];
+    if (result is! List) throw const FormatException('Invalid snooze response');
     return result
         .whereType<Map>()
         .map((raw) => RingingAlarm.fromJson(Map<String, dynamic>.from(raw)))

@@ -73,6 +73,9 @@ final _catalogs = {
 AppLocalizations get appStrings =>
     _catalogs[AppLanguage.instance.effective.languageCode]!;
 
+// A country name typed with either supported keyboard can be correct.
+Iterable<AppLocalizations> get appTranslations => _catalogs.values;
+
 extension AppStringsContext on BuildContext {
   AppLocalizations get strings =>
       Localizations.of<AppLocalizations>(this, AppLocalizations) ?? appStrings;

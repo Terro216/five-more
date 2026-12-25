@@ -7,17 +7,21 @@ class AppearanceSettings extends ChangeNotifier {
   bool saving = false;
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
-    mode = prefs.getString('five_more.theme') == 'light'
-        ? ThemeMode.light
-        : ThemeMode.dark;
+    mode = switch (prefs.getString('five_more.theme')) {
+      'light' => ThemeMode.light,
+      'system' => ThemeMode.system,
+      _ => ThemeMode.dark,
+    };
     notifyListeners();
   }
 
-  Future<void> toggle() async {
+  Future<void> toggle() =>
+      select(mode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark);
+
+  Future<void> select(ThemeMode next) async {
     if (saving) return;
     saving = true;
     notifyListeners();
-    final next = mode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
     try {
       final prefs = await SharedPreferences.getInstance();
       if (!await prefs.setString('five_more.theme', next.name)) {

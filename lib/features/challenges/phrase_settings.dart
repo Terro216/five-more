@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../app/theme.dart';
@@ -51,22 +53,32 @@ class _PhraseSettingsState extends State<PhraseSettings> {
         case PhraseRefreshState.interrupted:
           _show(appStrings.quoteDownloadStopped);
         case PhraseRefreshState.recent:
-          _show(appStrings.youCanDownloadMoreQuotesLater);
+          _show(null);
         case PhraseRefreshState.finished:
+          final pauses = _library.pauses;
           final failures = result.incomplete
+              .where(
+                (source) =>
+                    pauses[source]?.throttled != true &&
+                    !result.unreachable.contains(source),
+              )
               .map((source) => source.label)
               .join(', ');
-          final added = result.added > 0
-              ? appStrings.quotesAdded(result.added)
-              : '';
+          final messages = [
+            if (result.added > 0)
+              appStrings.quotesAdded(result.added)
+            else if (result.incomplete.isEmpty)
+              appStrings.noNewQuotesYet,
+            if (failures.isNotEmpty)
+              appStrings.quoteDownloadIncomplete(failures),
+            if (result.unreachable.isNotEmpty)
+              appStrings.quoteConnectionFailed(
+                result.unreachable.map((s) => s.label).join(', '),
+              ),
+          ];
           _show(
-            failures.isEmpty
-                ? (added.isEmpty ? appStrings.noNewQuotesYet : added)
-                : appStrings.quoteDownloadIncomplete(
-                    added.isEmpty ? '' : '$added ',
-                    failures,
-                  ),
-            failed: failures.isNotEmpty && result.added == 0,
+            messages.isEmpty ? null : messages.join(' '),
+            failed: result.incomplete.isNotEmpty && result.added == 0,
           );
       }
     } catch (_) {
@@ -145,18 +157,7 @@ class _PhraseSettingsState extends State<PhraseSettings> {
                         .quotesWillBeAvailableOfflineAfterDownloading,
               style: TextStyle(color: context.palette.muted),
             ),
-            TextButton.icon(
-              onPressed:
-                  !canChange || _library.refreshing || _library.alarmRinging
-                  ? null
-                  : _refresh,
-              icon: const Icon(Icons.download_rounded),
-              label: Text(
-                _library.refreshing
-                    ? context.strings.downloading
-                    : context.strings.downloadMore,
-              ),
-            ),
+            _DownloadControl(library: _library, download: _refresh),
           ],
           if (_status != null)
             Semantics(
@@ -174,4 +175,85 @@ class _PhraseSettingsState extends State<PhraseSettings> {
       );
     },
   );
+}
+
+class _DownloadControl extends StatefulWidget {
+  const _DownloadControl({required this.library, required this.download});
+  final PhraseLibrary library;
+  final VoidCallback download;
+
+  @override
+  State<_DownloadControl> createState() => _DownloadControlState();
+}
+
+class _DownloadControlState extends State<_DownloadControl> {
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _updateTimer();
+  }
+
+  @override
+  void didUpdateWidget(_DownloadControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _updateTimer();
+  }
+
+  void _updateTimer() {
+    _timer?.cancel();
+    if (widget.library.pauses.isEmpty || widget.library.alarmRinging) return;
+    _timer = Timer(const Duration(seconds: 1), () => setState(_updateTimer));
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  String _remaining(Duration duration) {
+    final seconds = (duration.inMilliseconds / 1000).ceil().clamp(
+      1,
+      0x7fffffff,
+    );
+    final hours = seconds ~/ 3600;
+    final minutes = hours > 0
+        ? '$hours:${(seconds ~/ 60 % 60).toString().padLeft(2, '0')}'
+        : '${seconds ~/ 60}';
+    return '$minutes:${(seconds % 60).toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final library = widget.library;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextButton.icon(
+          onPressed: library.canDownload ? widget.download : null,
+          icon: const Icon(Icons.download_rounded),
+          label: Text(
+            library.refreshing
+                ? context.strings.downloading
+                : context.strings.downloadMore,
+          ),
+        ),
+        for (final pause in library.pauses.entries)
+          Text(
+            pause.value.throttled
+                ? context.strings.quoteSourceLimited(
+                    pause.key.label,
+                    _remaining(pause.value.remaining),
+                  )
+                : context.strings.quoteSourcePause(
+                    pause.key.label,
+                    _remaining(pause.value.remaining),
+                  ),
+            style: TextStyle(color: context.palette.muted),
+          ),
+      ],
+    );
+  }
 }

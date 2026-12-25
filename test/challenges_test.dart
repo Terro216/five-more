@@ -32,6 +32,11 @@ void main() {
       for (final difficulty in ChallengeDifficulty.values) {
         for (var seed = 0; seed < 100; seed += 1) {
           final pattern = generateMemoryPattern(Random(seed), difficulty);
+          expect(pattern.cells, hasLength([3, 5, 8, 11][difficulty.index]));
+          expect(
+            pattern.previewDuration.inMilliseconds,
+            [5000, 4000, 3000, 2500][difficulty.index],
+          );
           expect(pattern.cells.length, lessThan(pattern.cellCount));
           expect(
             pattern.cells.every(
@@ -51,6 +56,45 @@ void main() {
         }
       }
     });
+
+    test('advanced patterns form separate groups without row wrapping', () {
+      for (final level in [
+        ChallengeDifficulty.hard,
+        ChallengeDifficulty.extreme,
+      ]) {
+        final patterns = <String>{};
+        for (var seed = 0; seed < 500; seed++) {
+          final pattern = generateMemoryPattern(Random(seed), level);
+          patterns.add((pattern.cells.toList()..sort()).join(','));
+          final left = {...pattern.cells};
+          final groups = <int>[];
+          final side = pattern.side;
+          while (left.isNotEmpty) {
+            final group = [left.first];
+            left.remove(group.first);
+            for (var i = 0; i < group.length; i++) {
+              final current = group[i];
+              final adjacent = left
+                  .where(
+                    (n) =>
+                        (current ~/ side - n ~/ side).abs() +
+                            (current % side - n % side).abs() ==
+                        1,
+                  )
+                  .toList();
+              group.addAll(adjacent);
+              left.removeAll(adjacent);
+            }
+            groups.add(group.length);
+          }
+          expect(
+            groups..sort(),
+            level == ChallengeDifficulty.hard ? [4, 4] : [3, 4, 4],
+          );
+        }
+        expect(patterns.length, greaterThan(450));
+      }
+    });
   });
 
   group('Stroop questions', () {
@@ -65,13 +109,18 @@ void main() {
           final question = generateStroopQuestion(random, difficulty);
           final names = question.choices.map((choice) => choice.name).toList();
           final inks = question.choices.map((choice) => choice.ink).toSet();
-          expect(names.toSet(), inks);
-          expect(inks.length, [3, 4, 6, 8][difficulty.index]);
-          expect(names.length, inks.length);
+          expect(names.toSet().length, [3, 4, 6, 8][difficulty.index]);
+          expect(names.length, names.toSet().length);
+          if (difficulty != ChallengeDifficulty.extreme) {
+            expect(names.toSet(), inks);
+            expect(question.buttons, StroopButtons.labels);
+          }
           expect(question.ink, isNot(question.word));
-          expect(names.where(question.accepts), [
+          final answer = question.choices.where(question.accepts).single;
+          expect(
+            question.byInk ? answer.ink : answer.name,
             question.target == StroopTarget.ink ? question.ink : question.word,
-          ]);
+          );
           differentInk |= question.choices.any(
             (choice) => choice.name != choice.ink,
           );
@@ -86,6 +135,49 @@ void main() {
         expect(differentInk, advanced);
       }
     });
+
+    test(
+      'extreme has one valid button even for repeated and conflicting inks',
+      () {
+        final random = Random(87);
+        for (var run = 0; run < 500; run++) {
+          final rounds = extremeStroopRounds(random);
+          expect(
+            rounds.length,
+            ChallengeSession(
+              kind: ChallengeKind.stroop,
+              difficulty: ChallengeDifficulty.extreme,
+            ).totalSteps,
+          );
+          expect(
+            rounds.where((b) => b == StroopButtons.monochrome),
+            hasLength(1),
+          );
+          expect(rounds.where((b) => b == StroopButtons.byInk), hasLength(2));
+          expect(rounds.where((b) => b == StroopButtons.pairs), hasLength(2));
+          for (final buttons in rounds) {
+            final q = generateStroopQuestion(
+              random,
+              ChallengeDifficulty.extreme,
+              extremeButtons: buttons,
+            );
+            final inks = q.choices.map((c) => c.ink);
+            final copies = buttons == StroopButtons.monochrome
+                ? 8
+                : buttons == StroopButtons.pairs
+                ? 2
+                : 1;
+            for (final ink in inks.toSet()) {
+              expect(inks.where((c) => c == ink), hasLength(copies));
+            }
+            final correct = q.choices.where(q.accepts).single;
+            final target = q.target == StroopTarget.ink ? q.ink : q.word;
+            expect(q.byInk ? correct.ink : correct.name, target);
+            if (copies == 1) expect(correct.ink, isNot(correct.name));
+          }
+        }
+      },
+    );
   });
 
   group('Challenge progression', () {
