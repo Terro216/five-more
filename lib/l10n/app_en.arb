@@ -1,5 +1,50 @@
 {
   "@@locale": "en",
+  "alarmChangedWhileEditing": "The alarm changed. Reopen it to check its settings.",
+  "snoozeBudgetOnly": "One snooze of {minutes} min",
+  "@snoozeBudgetOnly": {"placeholders":{"minutes":{"type":"int"}}},
+  "snoozeBudgetFull": "{count} snoozes of {minutes} min",
+  "@snoozeBudgetFull": {"placeholders":{"count":{"type":"int"},"minutes":{"type":"int"}}},
+  "snoozeBudgetRemainder": "{count, plural, one{One snooze of {minutes} min} other{{count} snoozes of {minutes} min}}, then one of {remaining} min",
+  "@snoozeBudgetRemainder": {"placeholders":{"count":{"type":"int"},"minutes":{"type":"int"},"remaining":{"type":"int"}}},
+  "sleepSplitRange": "Enter a time between {start} and {end} for falling back asleep.",
+  "@sleepSplitRange": {"placeholders":{"start":{"type":"String"},"end":{"type":"String"}}},
+  "sleepApproximateDuration": "about {duration}",
+  "@sleepApproximateDuration": {"placeholders":{"duration":{"type":"String"}}},
+  "practiceComplete": "Practice complete",
+  "practiceElapsed": "Time · {duration}",
+  "@practiceElapsed": {"placeholders":{"duration":{"type":"String"}}},
+  "practiceErrors": "Mistakes · {count}",
+  "@practiceErrors": {"placeholders":{"count":{"type":"int"}}},
+  "practiceHarder": "Try a harder level",
+  "sleepFromPhone": "Sleep charts from the diary on this phone",
+  "snoozeDecoy1": "MOER",
+  "snoozeDecoy2": "MROE",
+  "snoozeDecoy3": "OMRE",
+  "snoozeDecoy4": "MERO",
+  "snoozeDecoy5": "ROEM",
+  "alarmName": "Name",
+  "deleteAfterDismissal": "Delete alarm after dismissal",
+  "matchCaseAndPunctuation": "Type the mirrored phrase with the same capital letters and punctuation.",
+  "matchLetterCase": "Enter the code using Latin letters. Match uppercase and lowercase letters.",
+  "readTheWord": "Read the word",
+  "whichColorIsNamed": "Which color is named?",
+  "ignoreTheInk": "Read the name",
+  "matchTheText": "Match the text",
+  "readTheLetters": "What does it say?",
+  "nameTheInk": "Name the ink color",
+  "ignoreTheWord": "Name the text color",
+  "whichPaint": "What’s the ink color?",
+  "lookAtTheInk": "Identify the ink",
+  "noCorrectAnswer": "None of the above",
+  "quoteSourceLimited": "{source} has temporarily limited downloads.",
+  "matchingEventCounts": "Event counts match on this phone and in the summary · {count}",
+  "bedDeviation": "Difference from target bedtime",
+  "wakeDeviation": "Difference from target wake-up time",
+  "bedtimeReminderAt": "Your bedtime reminder will go off at {time}.",
+  "durationRange": "Enter {minimum} to {maximum}, with minutes from 00 to 59.",
+  "joinEarlierSleep": "Combine with the sleep ending at {time}",
+  "mirrorExtremeWindow": "Open the window for a minute. Can you hear the birds outside?",
   "chooseBothRatings": "Rate your sleep and how easy it was to wake up.",
   "dismissedAfterTask": "Dismissed after completing a challenge",
   "sleepEntryChanged": "This entry changed while you were editing it. Copy any text you want to keep, then reopen the entry to compare.",
@@ -100,13 +145,12 @@
   "harderAfterEachSnooze": "Harder after each snooze",
   "snoozingIsTurnedOff": "Snoozing is turned off.",
   "eachSnoozeRaisesTheDifficultyByOne": "Each snooze raises the difficulty by one level",
-  "chooseARingToTry": "Choose a ring to try",
   "tryChallenge": "Try challenge",
   "snooze": "Snooze",
   "totalSnoozeTime": "Total snooze time",
-  "snoozeDuration": "Snooze duration",
+  "snoozeDuration": "Snooze length on tap",
   "hideTheSnoozeButton": "Hide the snooze button",
-  "movingSnoozeExplanation": "Find the snooze button among identical tiles. It moves after each snooze.",
+  "movingSnoozeExplanation": "Find MORE among similar labels. It moves after each snooze.",
   "soundAndVibration": "Sound and vibration",
   "alarmBackground": "Alarm background",
   "choosePhoto": "Choose photo",
@@ -115,10 +159,8 @@
   "removeBackground": "Remove background",
   "iphonePhotoPrivacy": "Your photo stays on this phone. On iPhone, it appears when you open the app.",
   "yourPhotoStaysOnThisPhone": "Your photo stays on this phone.",
-  "nameOptional": "Name (optional)",
   "eGMorningWalk": "e.g. Morning walk",
   "delete": "Delete",
-  "afterDismissal": "After dismissal",
   "iosChallengeNotice": "On iPhone, you can stop the system alarm without a challenge. Open the app to take the challenge.",
   "customChallengeOrder": "Custom challenge order",
   "reorderStagesHint": "Drag the handles to reorder. You can add the same challenge more than once.",
@@ -148,16 +190,6 @@
   "chooseAudioFile": "Choose audio file",
   "iosAudioLengthHint": "On iPhone, the first 29 seconds of the file are used.",
   "couldntOpenTheFileTryAgain": "Couldn’t open the file. Try again.",
-  "firstRing": "First ring",
-  "after1Snooze": "After 1 snooze",
-  "afterSnoozes": "{count, plural, one{After {count} snooze} other{After {count} snoozes}}",
-  "@afterSnoozes": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "couldntChangeTheTime": "Couldn’t change the time",
   "sleepDiary": "Sleep diary",
   "howDidYouSleep": "How did you sleep?",
@@ -567,11 +599,6 @@
       }
     }
   },
-  "dawn": "DAWN",
-  "rise": "RISE",
-  "rest": "REST",
-  "noon": "NOON",
-  "five": "FIVE",
   "findMoreHoldToChooseSnoozeTime": "Find MORE · hold to choose snooze time",
   "more": "MORE",
   "movingSnoozeHint": "MORE. Snooze for {minutes} min. Hold to choose snooze time.",
@@ -645,9 +672,9 @@
   "mirrorMediumMorning": "the morning begins today",
   "mirrorMediumStep": "the first step is done",
   "mirrorMediumDaybreak": "daybreak is just outside",
-  "mirrorExtremeBedtime": "tomorrow morning starts with choosing to go to bed on time tonight",
-  "mirrorExtremeMorning": "I choose to get up now and give myself a peaceful start to the day",
-  "mirrorExtremeStep": "a small step into the morning helps me take a bigger step toward my goal",
+  "mirrorExtremeBedtime": "Tomorrow starts tonight, so I will put my phone down and get some sleep.",
+  "mirrorExtremeMorning": "The sun is already up. I wonder who else is awake this early?",
+  "mirrorExtremeStep": "First I will open the curtains, then put the kettle on. Are you up yet?",
   "mirrorHardAlarm": "today I get up when the first alarm rings",
   "mirrorHardMorning": "a new morning begins with a small step",
   "mirrorHardEyes": "I open my eyes and start a brand new day",
@@ -853,20 +880,6 @@
   "couldntReadQuoteSettingsReopenThisScreen": "Couldn’t read quote settings. Reopen this screen.",
   "couldntSaveTheSettingTryAgain": "Couldn’t save the setting. Try again.",
   "quoteDownloadStopped": "Download stopped. Your saved quotes are still available.",
-  "quoteSourceLimited": "{source} limited downloads. Try again in {time}.",
-  "@quoteSourceLimited": {
-    "placeholders": {
-      "source": {"type": "String"},
-      "time": {"type": "String"}
-    }
-  },
-  "quoteSourcePause": "Next download from {source} in {time}.",
-  "@quoteSourcePause": {
-    "placeholders": {
-      "source": {"type": "String"},
-      "time": {"type": "String"}
-    }
-  },
   "quoteConnectionFailed": "Couldn’t reach {sources}. Check your connection and try again.",
   "@quoteConnectionFailed": {
     "placeholders": {
@@ -968,7 +981,7 @@
   "olderEventsHaventLoadedYetTryAgain": "Older events haven’t loaded yet. Try again.",
   "fromDismissal": "{time} · based on alarm dismissal",
   "@fromDismissal": {"placeholders":{"time":{"type":"String"}}},
-  "historyDates": "Dates use the phone’s time zone. Snoozes count on the day selected and outcomes on the day the alarm ended.",
+  "historyDates": "Snoozes count on the day selected and outcomes on the day the alarm ended.",
   "archiveCoverage": "Events this period · {local} on this phone, {remote} in the summary.",
   "@archiveCoverage": {"placeholders":{"local":{"type":"int"},"remote":{"type":"int"}}},
   "partialArchive": "This phone may have only part of the archive. Missing records do not rule out an alarm.",
@@ -1006,7 +1019,7 @@
   "dateRange": "Date range…",
   "historySavedOnThisPhone": "Events saved on this phone",
   "savedSummaryFromTheServerRefreshUnavailable": "Saved summary from the server · refresh unavailable",
-  "syncedChartScope": "Alarms · synced events. Recent local changes may be missing.",
+  "syncedChartScope": "Alarms · server summary",
   "noMorningEventsYet": "No alarm occurrences recorded this period.",
   "inTheSelectedPeriod": "Recorded snoozes · {count}",
   "@inTheSelectedPeriod": {
@@ -1034,7 +1047,7 @@
   "sleepAndWellBeing": "Sleep and well-being",
   "estimatedSleepAndYourRatings": "Duration is estimated from your diary. Alarm entries use dismissal as the end of sleep unless you edit the time.",
   "noSleepRatingsYet": "No sleep ratings yet.",
-  "hrEstimatedSleep": "hr · estimated sleep",
+  "hrEstimatedSleep": "Estimated sleep",
   "events": "Events",
   "loadedForThisPeriod": "Loaded on this phone for the period · {count}",
   "@loadedForThisPeriod": {
@@ -1078,33 +1091,11 @@
       }
     }
   },
-  "targetDurationMin": "Target duration: {minutes} min",
-  "@targetDurationMin": {
-    "placeholders": {
-      "minutes": {
-        "type": "Object"
-      }
-    }
-  },
   "noRatingsToCompareYet": "No ratings to compare yet.",
   "hr": "hr",
   "sleepDurationChartHint": "Each point represents one sleep, including naps. Times are estimates.",
-  "scheduleMin": "Schedule: {bedtime} – {wakeTime} · ±{tolerance} min",
-  "@scheduleMin": {
-    "placeholders": {
-      "bedtime": {
-        "type": "Object"
-      },
-      "wakeTime": {
-        "type": "Object"
-      },
-      "tolerance": {
-        "type": "Object"
-      }
-    }
-  },
   "scheduleDeviationDescription": "The larger of the bedtime and wake-up deviations",
-  "regularityCoverage": "Eligible ratings: {eligible}. Outside the ±6 hr wake-up window: {outside}, shown separately under duration. Missing an original estimate or time zone: {missing}.",
+  "regularityCoverage": "Ratings included · {eligible}. Outside the ±{window} window · {outside}. Missing data · {missing}.",
   "@regularityCoverage": {
     "placeholders": {
       "eligible": {
@@ -1115,24 +1106,18 @@
       },
       "missing": {
         "type": "Object"
+      },
+      "window": {
+        "type": "String"
       }
     }
   },
-  "bedtimeEstimateMethod": "Bedtime is estimated by subtracting the saved time to fall asleep from estimated sleep onset. Times use the local time zone saved with the rating and account for midnight.",
+  "bedtimeEstimateMethod": "Bedtime is estimated by subtracting the time it took to fall asleep from sleep onset.",
   "dismissed": "Dismissed",
   "emergency": "Emergency",
   "missedTimedOut": "Missed / timed out",
-  "targetLine": "Target line: {value} {unit}",
-  "@targetLine": {
-    "placeholders": {
-      "value": {
-        "type": "Object"
-      },
-      "unit": {
-        "type": "Object"
-      }
-    }
-  },
+  "targetLine": "Target · {value}",
+  "@targetLine": {"placeholders":{"value":{"type":"String"}}},
   "aMessageFromYourMorningSelf": "A message from your morning self",
   "morningMessageDescription": "Record how it felt to get up. Tonight, listen to your sleepy self for a reminder of why you wanted an earlier bedtime.",
   "save": "Save · {duration}",
@@ -1152,10 +1137,8 @@
       }
     }
   },
-  "recordForUpTo5MinutesAdd": "Record for up to 5 minutes. Add more time or save early.",
   "timeToFallAsleep": "Time to fall asleep",
   "remindMeAtBedtime": "Remind me at bedtime",
-  "theNotificationOpensYourMorningRecordings": "The notification opens your morning recordings",
   "myBedtimeIs": "My bedtime is {time}",
   "@myBedtimeIs": {
     "placeholders": {
@@ -1190,16 +1173,13 @@
       }
     }
   },
-  "personalGoalPrivacy": "Choose a personal goal. It stays on this phone and doesn’t change your alarms.",
+  "personalGoalPrivacy": "Goals stay on this phone and don’t change your alarms.",
   "sleepDuration": "Sleep duration",
   "targetDuration": "Target duration",
   "regularSchedule": "Regular schedule",
   "goToBedAt": "Go to bed at",
-  "hhMm": "HH:MM",
-  "enterATimeFrom0000To": "Enter a time from 00:00 to 23:59",
   "wakeUpAt": "Wake up at",
   "allowedVariation": "Allowed variation",
-  "bedtimeComparisonHint": "Times are compared in local time. Bedtime is estimated from your sleep entry.",
   "couldntSaveTheGoalTryAgain": "Couldn’t save the goal. Try again.",
   "saveGoal": "Save goal",
   "sleepEnding": "Sleep ending {date}",
@@ -1228,8 +1208,7 @@
   "whenDidYouFallAsleep": "When did you fall asleep?",
   "wakeUpTime": "Wake-up time",
   "whenDidYouWakeUp": "When did you wake up?",
-  "iSleptAgainBetweenAlarms": "I slept again between alarms",
-  "splitSleepExplanation": "When off, these alarms count as one sleep. Turn on to save the last wake-up separately, then enter when you fell asleep again.",
+  "iSleptAgainBetweenAlarms": "Treat the last wake-up as a separate sleep",
   "whenDidYouFallAsleepAgain": "When did you fall asleep again?",
   "estimatedSleep": "Estimated sleep: {duration}",
   "@estimatedSleep": {
@@ -1241,13 +1220,9 @@
   },
   "sleepNote": "Sleep note",
   "whatWouldYouLikeToRememberAbout": "What would you like to remember about this night?",
-  "optionalSavedOnThisDevice": "Optional · saved on this device",
-  "sleepNoteSyncHint": "Optional. To sync notes, turn on Sleep diary in Sync.",
-  "wakeTimeEstimateHint": "You can adjust these times. Dismissing an alarm doesn’t confirm when you woke up.",
   "invalidSleepInterval": "Sleep start must be before wake-up. Check the times.",
   "couldntSaveTheRatingTryAgain": "Couldn’t save the rating. Try again.",
   "saveRating": "Save rating",
-  "chooseADateToRateYourSleep": "Choose a date to rate your sleep or edit a saved entry.",
   "skipAllUnrated": "Skip all unrated ({count})",
   "@skipAllUnrated": {
     "placeholders": {

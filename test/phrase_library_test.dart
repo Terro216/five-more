@@ -108,7 +108,7 @@ void main() {
       await tap('Пополнить запас');
       expect(find.text('Цитат офлайн — 1'), findsOneWidget);
       expect(
-        find.textContaining('Citaty.info ограничил загрузку. Повтори через'),
+        find.textContaining('Citaty.info временно ограничил загрузку.'),
         findsOneWidget,
       );
       expect(hosts, isNot(contains(QuoteSource.banter.host)));
@@ -118,7 +118,10 @@ void main() {
       await tap('Пополнить запас');
       expect(hosts, List.filled(4, QuoteSource.banter.host));
       expect(find.text('Цитат офлайн — 1'), findsOneWidget);
-      expect(find.textContaining('Citaty.info ограничил'), findsNothing);
+      expect(
+        find.textContaining('Citaty.info временно ограничил'),
+        findsNothing,
+      );
       await tap('Пополнить запас');
       expect(hosts, List.filled(8, QuoteSource.banter.host));
       expect(find.text('Новых подходящих цитат пока нет.'), findsOneWidget);
@@ -144,74 +147,76 @@ void main() {
     expect(library.availableCount, 0);
   });
 
-  testWidgets('a real banter limit counts down and never auto-downloads', (
-    tester,
-  ) async {
-    var now = DateTime.utc(2026, 12, 12, 9);
-    var requests = 0;
-    final client = MockClient((_) async {
-      requests++;
-      if (requests == 1) {
-        return http.Response(
-          '',
-          429,
-          headers: {
-            'date': 'Sat, 12 Dec 2026 10:00:00 GMT',
-            'retry-after': 'Sat, 12 Dec 2026 10:00:03 GMT',
-          },
-        );
-      }
-      throw http.ClientException('offline');
-    });
-    final library = _TestPhraseLibrary(client, now: () => now);
-    addTearDown(library.dispose);
-    addTearDown(client.close);
-    await library.setEnabled(true);
-    await library.setSelection(QuoteSelection.banterOnly);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: ListView(children: [PhraseSettings(library: library)]),
+  testWidgets(
+    'a real limit expires without a countdown or automatic download',
+    (tester) async {
+      var now = DateTime.utc(2026, 12, 12, 9);
+      var requests = 0;
+      final client = MockClient((_) async {
+        requests++;
+        if (requests == 1) {
+          return http.Response(
+            '',
+            429,
+            headers: {
+              'date': 'Sat, 12 Dec 2026 10:00:00 GMT',
+              'retry-after': 'Sat, 12 Dec 2026 10:00:03 GMT',
+            },
+          );
+        }
+        throw http.ClientException('offline');
+      });
+      final library = _TestPhraseLibrary(client, now: () => now);
+      addTearDown(library.dispose);
+      addTearDown(client.close);
+      await library.setEnabled(true);
+      await library.setSelection(QuoteSelection.banterOnly);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListView(children: [PhraseSettings(library: library)]),
+          ),
         ),
-      ),
-    );
-    await tester.tap(find.text('Фразы для зеркального текста'));
-    await tester.pumpAndSettle();
-    final download = find.text('Пополнить запас');
-    await tester.ensureVisible(download);
-    await tester.tap(download);
-    await tester.pumpAndSettle();
-    expect(
-      find.text('quotes.to.digital ограничил загрузку. Повтори через 0:03.'),
-      findsOneWidget,
-    );
-    expect(library.canDownload, isFalse);
-    final reopened = PhraseLibrary(now: () => now);
-    addTearDown(reopened.dispose);
-    await reopened.load();
-    expect(reopened.pauses[QuoteSource.banter]?.throttled, isTrue);
-    expect(
-      (await reopened.refresh(client: client)).state,
-      PhraseRefreshState.recent,
-    );
-    now = now.add(const Duration(seconds: 2));
-    await tester.pump(const Duration(seconds: 2));
-    expect(find.textContaining('через 0:01.'), findsOneWidget);
-    now = now.add(const Duration(seconds: 1));
-    await tester.pumpAndSettle(const Duration(seconds: 1));
-    expect(find.textContaining('ограничил загрузку'), findsNothing);
-    expect(requests, 1);
-    expect(library.canDownload, isTrue);
-    await tester.tap(download);
-    await tester.pumpAndSettle();
-    expect(requests, 2);
-    expect(
-      find.textContaining('Нет ответа от quotes.to.digital'),
-      findsOneWidget,
-    );
-    expect(library.canDownload, isTrue);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+      );
+      await tester.tap(find.text('Фразы для зеркального текста'));
+      await tester.pumpAndSettle();
+      final download = find.text('Пополнить запас');
+      await tester.ensureVisible(download);
+      await tester.tap(download);
+      await tester.pumpAndSettle();
+      expect(
+        find.text('quotes.to.digital временно ограничил загрузку.'),
+        findsOneWidget,
+      );
+      expect(library.canDownload, isFalse);
+      final reopened = PhraseLibrary(now: () => now);
+      addTearDown(reopened.dispose);
+      await reopened.load();
+      expect(reopened.pauses[QuoteSource.banter]?.throttled, isTrue);
+      expect(
+        (await reopened.refresh(client: client)).state,
+        PhraseRefreshState.recent,
+      );
+      now = now.add(const Duration(seconds: 2));
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.textContaining('0:01'), findsNothing);
+      expect(find.textContaining('ограничил загрузку'), findsOneWidget);
+      now = now.add(const Duration(seconds: 1));
+      await tester.pumpAndSettle(const Duration(seconds: 1));
+      expect(find.textContaining('ограничил загрузку'), findsNothing);
+      expect(requests, 1);
+      expect(library.canDownload, isTrue);
+      await tester.tap(download);
+      await tester.pumpAndSettle();
+      expect(requests, 2);
+      expect(
+        find.textContaining('Нет ответа от quotes.to.digital'),
+        findsOneWidget,
+      );
+      expect(library.canDownload, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   test(
     'failing part of a batch keeps other quotes and credits on disk',
@@ -294,7 +299,15 @@ void main() {
     requests.clear();
     final more = await library.refresh(client: client);
     expect(more.added, 1);
-    expect(requests, List.filled(4, QuoteSource.banter.host));
+    expect(
+      requests.where((host) => host == QuoteSource.banter.host),
+      hasLength(4),
+    );
+    expect(
+      requests,
+      containsAll([QuoteSource.wikiquote.host, QuoteSource.citaty.host]),
+    );
+    expect(library.pauses, isEmpty);
     expect(library.availableCount, 4);
 
     final reopened = PhraseLibrary();
@@ -306,7 +319,10 @@ void main() {
       (await reopened.refresh(client: client)).state,
       PhraseRefreshState.finished,
     );
-    expect(requests, List.filled(8, QuoteSource.banter.host));
+    expect(
+      requests.where((host) => host == QuoteSource.banter.host),
+      hasLength(8),
+    );
     final picked = [
       for (var seed = 0; seed < 10; seed++)
         reopened.next(Random(seed), ChallengeDifficulty.medium),

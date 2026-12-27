@@ -7,7 +7,6 @@ import '../../models/sleep_entry.dart';
 import '../../models/sleep_session.dart';
 import '../../services/local_database.dart';
 import '../../services/sleep_journal.dart';
-import '../../widgets/time_composer.dart';
 import 'sleep_review.dart';
 
 /// Reviews are chosen by date. Saving one never opens the next automatically.
@@ -32,21 +31,18 @@ class SleepReviews extends StatelessWidget {
     );
     if (day == null || !context.mounted) return;
     try {
-      // Include surrounding alarms in the chain and the preceding setup even
-      // when the user asks for an older date than the home screen can see.
+      // Include a preceding proposal (6 h), its full chain (3 h) and
+      // possible bedtime setup (36 h), including across midnight.
       final until = DateTime(day.year, day.month, day.day + 1);
       final events = await controller.storage.eventsBetween(
-        day.subtract(const Duration(hours: 39)),
+        day.subtract(const Duration(hours: 45)),
         until.add(const Duration(hours: 3)),
       );
       if (!context.mounted) return;
-      final sessions = SleepSession.fromEvents(
-        events,
-        separateOccurrences: journal.entries
-            .where((e) => e.separate)
-            .map((e) => e.occurrenceId)
-            .toSet(),
-      ).where((s) => DateUtils.isSameDay(s.lastEvent.at, day)).toList();
+      final archiveSessions = journal.sessionsFor(events);
+      final sessions = archiveSessions
+          .where((s) => DateUtils.isSameDay(s.lastEvent.at, day))
+          .toList();
       if (sessions.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(context.strings.noWakeUpsOnDate)),
@@ -71,13 +67,16 @@ class SleepReviews extends StatelessWidget {
         ),
       );
       if (selected == null || !context.mounted) return;
-      final existing = journal.entries
-          .where(
-            (e) =>
-                e.occurrenceId == selected.id ||
-                selected.occurrences.any(e.occurrences.contains),
-          )
-          .firstOrNull;
+      final existing = journal.reviewFor(selected);
+      if (existing != null && existing.occurrenceId.startsWith('manual:')) {
+        await openSleepWithoutAlarm(
+          context,
+          journal,
+          controller,
+          entry: existing,
+        );
+        return;
+      }
       final session = existing == null
           ? selected
           : SleepSession(
@@ -93,6 +92,7 @@ class SleepReviews extends StatelessWidget {
             controller: controller,
             event: session.lastEvent,
             session: session,
+            archiveSessions: archiveSessions,
           ),
         ),
       );
@@ -105,35 +105,58 @@ class SleepReviews extends StatelessWidget {
     }
   }
 
+  Widget _savedTitle(BuildContext context, SleepEntry entry) {
+    final bed = entry.bedAt.toLocal(), wake = entry.wokeAt.toLocal();
+    final dates = DateUtils.isSameDay(bed, wake)
+        ? appDate(wake)
+        : '${appDate(bed)} – ${appDate(wake)}';
+    final interval =
+        '${appClock(bed.hour, bed.minute)} – ${appClock(wake.hour, wake.minute)}';
+    // Measure elapsed time, not the difference between clock readings on
+    // separate dates. The two endpoints may straddle a daylight-saving change.
+    final elapsed = wake.difference(bed);
+    final duration = appDuration(
+      (elapsed.inMilliseconds / Duration.millisecondsPerMinute).ceil(),
+    );
+    final estimated =
+        entry.bedSource != 'manual' || entry.wakeSource != 'manual';
+    final separator =
+        MediaQuery.textScalerOf(context).scale(320) >
+            MediaQuery.sizeOf(context).width
+        ? '\n'
+        : ' · ';
+    final label = estimated
+        ? context.strings.sleepApproximateDuration(duration)
+        : duration;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(dates, style: Theme.of(context).textTheme.bodySmall),
+        Text(elapsed > Duration.zero ? '$interval$separator$label' : interval),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: Text(context.strings.sleepDiary)),
     body: AnimatedBuilder(
       animation: Listenable.merge([journal, controller]),
       builder: (context, _) {
-        final sessions = SleepSession.fromEvents(
-          controller.sleepEvents,
-          separateOccurrences: journal.entries
-              .where((e) => e.separate)
-              .map((e) => e.occurrenceId)
-              .toSet(),
-        );
+        final sessions = journal.sessionsFor(controller.sleepEvents);
         final rows =
             <({SleepSession? session, SleepEntry? entry, DateTime at})>[];
         final saved = <String>{};
-        final byOccurrence = <String, SleepEntry>{
-          for (final entry in journal.entries) ...{
-            entry.occurrenceId: entry,
-            for (final id in entry.occurrences) id: entry,
-          },
-        };
+        final pending = <SleepSession>[];
         for (final session in sessions) {
-          final entry =
-              byOccurrence[session.id] ??
-              session.occurrences
-                  .map((id) => byOccurrence[id])
-                  .whereType<SleepEntry>()
-                  .firstOrNull;
+          final entry = journal.reviewFor(session);
+          if (entry == null &&
+              !session.occurrences.any(journal.skipped.contains)) {
+            pending.add(session);
+          }
+          // Manual reviews have their own editor and remain in the saved list.
+          if (entry?.occurrenceId.startsWith('manual:') == true) continue;
           if (entry != null && !saved.add(entry.occurrenceId)) continue;
           rows.add((
             at: entry?.wokeAt ?? session.lastEvent.at,
@@ -169,9 +192,6 @@ class SleepReviews extends StatelessWidget {
           ));
         }
         rows.sort((a, b) => b.at.compareTo(a.at));
-        final pending = sessions
-            .where((s) => !s.occurrences.any(journal.reported))
-            .toList();
         return SafeArea(
           top: false,
           child: CustomScrollView(
@@ -206,8 +226,6 @@ class SleepReviews extends StatelessWidget {
                               : null,
                         ),
                       ),
-                    if (rows.isNotEmpty)
-                      Text(context.strings.chooseADateToRateYourSleep),
                     if (pending.isNotEmpty)
                       TextButton(
                         onPressed: () async {
@@ -247,9 +265,9 @@ class SleepReviews extends StatelessWidget {
                     final row = rows[index];
                     return ListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        '${sleepDateLabel(row.at)} · ${clockLabel(TimeOfDay.fromDateTime(row.at))}',
-                      ),
+                      title: row.entry == null
+                          ? Text(appDateTime(row.at))
+                          : _savedTitle(context, row.entry!),
                       subtitle: Text(
                         row.entry != null
                             ? context.strings.sleepRatingsSummary(
@@ -262,7 +280,13 @@ class SleepReviews extends StatelessWidget {
                               )
                             : row.session!.occurrences.any(journal.reported)
                             ? context.strings.ratingSkipped
-                            : context.strings.unrated,
+                            : [
+                                context.strings.unrated,
+                                if (row.session!.occurrences.length > 1)
+                                  context.strings.alarmCountSuffix(
+                                    row.session!.occurrences.length,
+                                  ),
+                              ].join(),
                       ),
                       trailing: Icon(
                         row.entry == null

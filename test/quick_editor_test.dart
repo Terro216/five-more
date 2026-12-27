@@ -2,7 +2,7 @@ import 'package:five_more/app/alarm_controller.dart';
 import 'package:five_more/app/theme.dart';
 import 'package:five_more/features/alarms/alarm_editor.dart';
 import 'package:five_more/features/challenges/challenge_models.dart';
-import 'package:five_more/features/challenges/challenge_screen.dart';
+import 'package:five_more/l10n/strings.dart';
 import 'package:five_more/models/alarm.dart';
 import 'package:five_more/services/alarm_storage.dart';
 import 'package:flutter/material.dart';
@@ -84,6 +84,174 @@ Future<void> _tap(WidgetTester tester, Finder finder) async {
 final _save = find.byKey(const ValueKey('save-alarm'));
 
 void main() {
+  for (final remove in [false, true]) {
+    testWidgets('Back cannot restore a dismissed one-shot (delete $remove)', (
+      tester,
+    ) async {
+      final alarm = Alarm(
+        id: 'one-shot',
+        hour: 7,
+        minute: 30,
+        configurationId: 'original',
+        dismissalMode: 'normal',
+        deleteAfterDismiss: remove,
+      );
+      final gateway = FakeAlarmGateway()..nativeAlarms[alarm.id] = alarm;
+      final controller = AlarmController(
+        gateway: gateway,
+        storage: MemoryAlarmStorage(),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize(startPolling: false);
+      await _openEditor(tester, controller, alarm: alarm);
+      final title = find.byKey(const ValueKey('alarm-title'));
+      await _reveal(tester, title);
+      await tester.enterText(title, 'Изменено до звонка');
+      if (remove) {
+        gateway.nativeAlarms.remove(alarm.id);
+      } else {
+        gateway.nativeAlarms[alarm.id] = alarm.copyWith(enabled: false);
+      }
+      gateway.pendingEvents.add(
+        AlarmEvent(
+          eventId: 'dismissed',
+          alarmId: alarm.id,
+          occurrenceId: 'ring',
+          type: 'dismissed',
+          at: DateTime(2026, 12, 21, 7, 32),
+          configurationId: alarm.configurationId,
+        ),
+      );
+      await controller.poll();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          remove
+              ? appStrings.thisAlarmHasAlreadyBeenDeleted
+              : appStrings.alarmChangedWhileEditing,
+        ),
+        findsWidgets,
+      );
+      await tester.tap(find.byKey(const ValueKey('discard-editor')));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlarmEditor), findsNothing);
+      expect(gateway.scheduleCalls, isEmpty);
+      expect(
+        controller.alarmById(alarm.id)?.enabled,
+        remove ? isNull : isFalse,
+      );
+    });
+  }
+
+  testWidgets(
+    'budget edits preserve the chosen step and show the actual last snooze',
+    (tester) async {
+      final gateway = FakeAlarmGateway();
+      final controller = AlarmController(
+        gateway: gateway,
+        storage: MemoryAlarmStorage(),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize(startPolling: false);
+      await _openEditor(tester, controller, width: 320, textScale: 1.5);
+      final budget = find.byKey(const ValueKey('snooze-budget'));
+      await _reveal(tester, budget);
+      final input = find.descendant(
+        of: budget,
+        matching: find.byType(TextField),
+      );
+      final step = find.descendant(
+        of: find.byKey(const ValueKey('snooze-minutes')),
+        matching: find.byType(TextField),
+      );
+      final summary = find.byKey(const ValueKey('snooze-summary'));
+      void expectPlan(int minutes, String label) {
+        expect(tester.widget<TextField>(step).controller!.text, '$minutes');
+        expect(tester.widget<Text>(summary).data, label);
+      }
+
+      Future<void> type(String text) async {
+        await tester.enterText(input, text);
+        await tester.pump();
+      }
+
+      expectPlan(5, appStrings.snoozeBudgetFull(3, 5));
+      await type('');
+      expect(summary, findsNothing);
+      await type('1');
+      expectPlan(1, appStrings.snoozeBudgetOnly(1));
+      await type('12');
+      expectPlan(5, appStrings.snoozeBudgetRemainder(2, 5, 2));
+      await type('120');
+      expectPlan(5, appStrings.snoozeBudgetFull(24, 5));
+      await type('7');
+      expectPlan(5, appStrings.snoozeBudgetRemainder(1, 5, 2));
+      await type('5');
+      expectPlan(5, appStrings.snoozeBudgetOnly(5));
+      await type('0');
+      expect(summary, findsNothing);
+      await type('15');
+      expectPlan(5, appStrings.snoozeBudgetFull(3, 5));
+
+      // Intermediate slider callbacks during a single drag must be reversible.
+      final slider = find.descendant(of: budget, matching: find.byType(Slider));
+      final move = tester.widget<Slider>(slider).onChanged!;
+      move(1);
+      await tester.pump();
+      expectPlan(1, appStrings.snoozeBudgetOnly(1));
+      move(60);
+      await tester.pump();
+      expectPlan(5, appStrings.snoozeBudgetFull(12, 5));
+      await tester.tap(_save);
+      await tester.pumpAndSettle();
+      expect(gateway.scheduleCalls.single.snoozeMinutes, 5);
+      expect(gateway.scheduleCalls.single.snoozeBudget, 60);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a shorter budget caps a single tap and a longer step cannot increase it',
+    (tester) async {
+      final gateway = FakeAlarmGateway();
+      final controller = AlarmController(
+        gateway: gateway,
+        storage: MemoryAlarmStorage(),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize(startPolling: false);
+      await _openEditor(tester, controller);
+      final budget = find.byKey(const ValueKey('snooze-budget'));
+      await _reveal(tester, budget);
+      final field = find.descendant(
+        of: budget,
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(field, '3');
+      await tester.pump();
+      final step = find.descendant(
+        of: find.byKey(const ValueKey('snooze-minutes')),
+        matching: find.byType(TextField),
+      );
+      expect(tester.widget<TextField>(step).controller!.text, '3');
+      await tester.enterText(step, '8');
+      await tester.pump();
+      expect(tester.widget<TextField>(field).controller!.text, '3');
+      expect(find.text(appStrings.wholeNumberFromTo(1, 3)), findsOneWidget);
+      await tester.tap(_save);
+      await tester.pumpAndSettle();
+      expect(gateway.scheduleCalls, isEmpty);
+      await tester.enterText(step, '3');
+      await tester.pump();
+      await tester.tap(_save);
+      await tester.pumpAndSettle();
+      expect(gateway.scheduleCalls.single.snoozeBudget, 3);
+      expect(gateway.scheduleCalls.single.snoozeMinutes, 3);
+    },
+  );
+
   testWidgets(
     'Back on a new alarm preserves an inactive draft and clears invalid QR explicitly',
     (tester) async {
@@ -130,7 +298,7 @@ void main() {
     await _reveal(tester, find.byKey(const ValueKey('snooze-budget')));
     await _reveal(tester, find.text('Звук и вибрация'));
     await _reveal(tester, find.byKey(const ValueKey('delete-after-dismiss')));
-    expect(find.text('Удалить'), findsOneWidget);
+    expect(find.text('Удалить будильник после отключения'), findsOneWidget);
     await tester.tap(_save);
     await tester.pumpAndSettle();
     final saved = controller.alarms.single;
@@ -209,13 +377,8 @@ void main() {
           tester,
           find.byKey(const ValueKey('challenge-kind-sequence')),
         );
-        await _tap(tester, find.byKey(const ValueKey('practice-alarm')));
-        expect(
-          tester.widget<ChallengeScreen>(find.byType(ChallengeScreen)).kind,
-          ChallengeKind.sequence,
-        );
-        Navigator.of(tester.element(find.byType(ChallengeScreen))).pop();
-        await tester.pumpAndSettle();
+        await _reveal(tester, find.byKey(const ValueKey('alarm-snoozes')));
+        expect(find.byKey(const ValueKey('practice-alarm')), findsNothing);
         await _reveal(tester, find.byKey(const ValueKey('alarm-title')));
         await tester.enterText(
           find.byKey(const ValueKey('alarm-title')),

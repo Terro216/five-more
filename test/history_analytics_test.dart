@@ -307,19 +307,117 @@ void main() {
       await tester.tap(find.text(appStrings.days(7)));
       await tester.pumpAndSettle();
       final plots = tester.widgetList<DataPlot>(find.byType(DataPlot)).toList();
-      expect(plots, hasLength(4));
+      expect(plots, hasLength(3));
+      expect(plots.first.duration, PlotDuration.hours);
+      expect(plots.first.target, 7.5);
+      expect(
+        find.text(appStrings.targetLine(appDuration(450))),
+        findsOneWidget,
+      );
       for (final plot in plots) {
         expect(plot.connect, isFalse);
         expect(plot.points.last.day, at);
         expect(plot.points.length, 7);
       }
-      expect(plots[2].points.last.value, 5);
-      expect(plots[3].points.last.value, 1);
-      expect(plots[2].floor, 1);
+      expect(plots[1].points.last.value, 5);
+      expect(plots[2].points.last.value, 1);
+      expect(plots[1].floor, 1);
       expect(find.text(appStrings.ratingCoverage(7, 7, 0)), findsOneWidget);
       expect(find.textContaining('Лучшие оценки'), findsNothing);
     },
   );
+
+  testWidgets(
+    'sleep points, axis labels and the target use hours and minutes',
+    (tester) async {
+      final entry = SleepEntry(
+        occurrenceId: 'precise',
+        bedAt: morning.subtract(const Duration(hours: 7, minutes: 48)),
+        wokeAt: morning,
+        sleepQuality: 4,
+        wakeQuality: 3,
+      );
+      final journal = SleepJournal()
+        ..ready = true
+        ..entries = [entry]
+        ..goals = const SleepGoals(durationMinutes: 455);
+      addTearDown(journal.dispose);
+      tester.view.physicalSize = const Size(390, 3500);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HistoryView(events: const [], journal: journal, now: morning),
+          ),
+        ),
+      );
+      final plots = tester.widgetList<DataPlot>(find.byType(DataPlot));
+      final duration = plots.singleWhere(
+        (plot) => plot.duration == PlotDuration.hours,
+      );
+      expect(duration.points.single.value, 7.8);
+      expect(find.textContaining('7 ч 48 мин'), findsOneWidget);
+      expect(find.textContaining('7 ч 35 мин'), findsOneWidget);
+      expect(find.textContaining('7,8 ч'), findsNothing);
+      expect(PlotDuration.hours.tickLabel(7.8), '7:48');
+      expect(PlotDuration.minutes.tickLabel(480), '8:00');
+      expect(PlotDuration.hours.tickLabel(7.999), '8:00');
+    },
+  );
+
+  for (final (tolerance, included) in [(30, false), (420, true), (720, true)]) {
+    testWidgets(
+      'regularity comparison respects a $tolerance minute tolerance',
+      (tester) async {
+        final entry = _night('afternoon', offset: 7);
+        final journal = SleepJournal()
+          ..ready = true
+          ..entries = [entry]
+          ..goals = SleepGoals(wakeMinute: 420, toleranceMinutes: tolerance)
+          ..sleepTimezones = {
+            entry.occurrenceId: {
+              'wakeAt': entry.wokeAt.millisecondsSinceEpoch,
+              'wakeOffsetMinutes': entry.wokeAt.timeZoneOffset.inMinutes,
+            },
+          };
+        addTearDown(journal.dispose);
+        tester.view.physicalSize = const Size(390, 3500);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: HistoryView(
+                events: const [],
+                journal: journal,
+                now: entry.wokeAt,
+              ),
+            ),
+          ),
+        );
+        final plots = tester
+            .widgetList<DataPlot>(find.byType(DataPlot))
+            .where((plot) => plot.duration == PlotDuration.minutes);
+        expect(plots.length, included ? 1 : 0);
+        if (included) {
+          expect(plots.single.points.single.value, 420);
+          expect(plots.single.target, tolerance);
+        }
+        expect(
+          find.text(
+            appStrings.regularityCoverage(
+              included ? 1 : 0,
+              included ? 0 : 1,
+              0,
+              appDuration(tolerance < 360 ? 360 : tolerance),
+            ),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+  }
 
   test('cumulative minutes, median, missing starts and local exit kinds', () {
     final events = [

@@ -161,7 +161,6 @@ void main() {
           storage: MemoryAlarmStorage(),
         );
         addTearDown(controller.dispose);
-        await controller.initialize(startPolling: false);
         final alarm = Alarm(
           id: 'qr-mix',
           hour: 7,
@@ -170,6 +169,8 @@ void main() {
           mixOrder: const [ChallengeKind.qr, ChallengeKind.math],
           qrValue: qrValue,
         );
+        gateway.nativeAlarms[alarm.id] = alarm;
+        await controller.initialize(startPolling: false);
         await tester.pumpWidget(
           MaterialApp(
             theme: fiveMoreTheme(),

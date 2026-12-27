@@ -187,7 +187,7 @@ MemoryPattern generateMemoryPattern(
     side: side,
     cells: marked,
     previewDuration: Duration(
-      milliseconds: [5000, 4000, 3000, 2500][difficulty.index],
+      milliseconds: [5000, 4000, 3000, 2000][difficulty.index],
     ),
   );
 }
@@ -377,6 +377,7 @@ class StroopQuestion {
   final List<StroopChoice> choices;
 
   bool get byInk => buttons == StroopButtons.byInk;
+  bool get acceptsNone => !choices.any(accepts);
   bool accepts(StroopChoice choice) =>
       (byInk ? choice.ink : choice.name) ==
       (target == StroopTarget.ink ? ink : word);
@@ -409,13 +410,20 @@ StroopQuestion generateStroopQuestion(
   final choices = colors.take(count).toList();
   final ink = choices[0];
   final word = choices[1];
-  choices.shuffle(random);
   final target = advanced && random.nextBool()
       ? StroopTarget.word
       : StroopTarget.ink;
   final buttons = difficulty == ChallengeDifficulty.extreme
       ? extremeButtons ?? extremeStroopRounds(random).first
       : StroopButtons.labels;
+  final answer = target == StroopTarget.ink ? ink : word;
+  // Replace only the scored attribute. Keep the same number of buttons
+  // and a plausible distractor even when there is no correct option.
+  final omit = random.nextInt(5) == 0;
+  if (omit && buttons != StroopButtons.byInk) {
+    choices[choices.indexOf(answer)] = colors[count];
+  }
+  choices.shuffle(random);
   final labelInks = switch (buttons) {
     StroopButtons.monochrome => List.filled(
       count,
@@ -430,10 +438,13 @@ StroopQuestion generateStroopQuestion(
   if (advanced &&
       (buttons == StroopButtons.labels || buttons == StroopButtons.byInk)) {
     labelInks.shuffle(random);
-    if (difficulty == ChallengeDifficulty.extreme) {
+    if (omit && buttons == StroopButtons.byInk) {
+      labelInks[labelInks.indexOf(answer)] = colors[count];
+    }
+    if (!omit && difficulty == ChallengeDifficulty.extreme) {
       // Reading the correct name and following the correct color must
       // lead to two different buttons when the response rule can change.
-      final index = choices.indexOf(target == StroopTarget.ink ? ink : word);
+      final index = choices.indexOf(answer);
       if (labelInks[index] == choices[index]) {
         final other = (index + 1 + random.nextInt(count - 1)) % count;
         labelInks[index] = labelInks[other];
@@ -455,12 +466,37 @@ StroopQuestion generateStroopQuestion(
 /// The stored phrase is ordinary text; only its visual presentation is mirrored.
 /// Tolerate typing conventions, not missing words or reversed answers.
 class MirrorTextQuestion {
-  const MirrorTextQuestion(this.text, {this.credit});
+  const MirrorTextQuestion(this.text, {this.credit, this.strict = false});
 
   final String text;
   final QuoteCredit? credit;
+  final bool strict;
 
-  bool accepts(String candidate) => answerKey(candidate) == answerKey(text);
+  MirrorTextQuestion forDifficulty(ChallengeDifficulty difficulty) =>
+      MirrorTextQuestion(
+        text,
+        credit: credit,
+        strict: difficulty == ChallengeDifficulty.extreme,
+      );
+
+  bool accepts(String candidate) => strict
+      ? _preciseKey(candidate) == _preciseKey(text)
+      : answerKey(candidate) == answerKey(text);
+
+  // Soft hyphens and variation selectors can arrive in HTML or cached
+  // phrases. Never require a user to reproduce invisible typography.
+  static final _invisible = RegExp(
+    r'[\u00ad\u034f\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]',
+  );
+
+  // Keyboard equivalents still require each punctuation mark, case and ё.
+  static String _preciseKey(String value) => value
+      .replaceAll(_invisible, '')
+      .trim()
+      .replaceAll(RegExp(r'[«»“”„]'), '"')
+      .replaceAll(RegExp(r'[‘’]'), "'")
+      .replaceAll(RegExp(r'[‐‑–—]'), '-')
+      .replaceAll('…', '...');
 
   static String answerKey(String value) => value
       .toLowerCase()
@@ -472,13 +508,14 @@ class MirrorTextQuestion {
   static String? clean(String? value, {bool english = false}) {
     if (value == null) return null;
     final phrase = value
+        .replaceAll(_invisible, '')
         .replaceAll(RegExp(r'[\u0300-\u036f]'), '')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
     if (phrase.length < 12 ||
         phrase.length > 140 ||
         RegExp(
-          r'[<>\x00-\x1f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]|https?://|www\.',
+          r'[<>\x00-\x1f]|https?://|www\.',
           caseSensitive: false,
         ).hasMatch(phrase) ||
         !RegExp(
@@ -515,6 +552,7 @@ MirrorTextQuestion generateMirrorTextQuestion(
       appStrings.mirrorExtremeBedtime,
       appStrings.mirrorExtremeMorning,
       appStrings.mirrorExtremeStep,
+      appStrings.mirrorExtremeWindow,
     ],
     ChallengeDifficulty.hard => [
       appStrings.mirrorHardAlarm,
@@ -524,7 +562,8 @@ MirrorTextQuestion generateMirrorTextQuestion(
     ],
   };
   final choices = phrases.where((phrase) => phrase != previous).toList();
-  return MirrorTextQuestion(choices[random.nextInt(choices.length)]);
+  return MirrorTextQuestion(choices[random.nextInt(choices.length)])
+      .forDifficulty(difficulty);
 }
 
 /// Excludes easily confused pairs such as O/0, I/l/1, B/8 and S/5.
@@ -537,13 +576,17 @@ class CaptchaQuestion {
     required this.code,
     required List<double> rotations,
     required this.decorationSeed,
+    this.caseSensitive = false,
   }) : rotations = List.unmodifiable(rotations);
 
   final String code;
   final List<double> rotations;
   final int decorationSeed;
 
-  bool accepts(String candidate) => candidate.trim().toUpperCase() == code;
+  final bool caseSensitive;
+  bool accepts(String candidate) =>
+      (caseSensitive ? candidate.trim() : candidate.trim().toUpperCase()) ==
+      code;
 }
 
 CaptchaQuestion generateCaptchaQuestion(
@@ -552,18 +595,27 @@ CaptchaQuestion generateCaptchaQuestion(
   String? previous,
 }) {
   final length = [4, 5, 8, 10][difficulty.index];
+  final strict = difficulty == ChallengeDifficulty.extreme;
+  String pick(String alphabet) => alphabet[random.nextInt(alphabet.length)];
   String code;
   do {
     final characters = [
-      captchaLetters[random.nextInt(captchaLetters.length)],
-      captchaDigits[random.nextInt(captchaDigits.length)],
-      for (var index = 2; index < length; index += 1)
-        captchaAlphabet[random.nextInt(captchaAlphabet.length)],
+      pick(captchaLetters),
+      pick(captchaDigits),
+      if (strict) ...[
+        // Use lower-case shapes distinguishable from their capitals even
+        // on small screens. In particular, never rely on size alone.
+        for (var i = 0; i < 4; i++) pick('aefhnrt'),
+        for (var i = 0; i < 3; i++) pick(captchaLetters),
+        pick(captchaDigits),
+      ] else
+        for (var index = 2; index < length; index++) pick(captchaAlphabet),
     ]..shuffle(random);
     code = characters.join();
   } while (code == previous);
   return CaptchaQuestion(
     code: code,
+    caseSensitive: strict,
     rotations: List.generate(length, (_) => (random.nextDouble() - .5) * .3),
     decorationSeed: random.nextInt(1 << 30),
   );

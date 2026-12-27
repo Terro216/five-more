@@ -1,8 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../app/theme.dart';
 import '../../l10n/strings.dart';
 import '../../models/sleep_goals.dart';
 import '../../services/sleep_journal.dart';
+import '../../widgets/duration_editor.dart';
+import '../../widgets/time_composer.dart';
 
 class SleepGoalsEditor extends StatefulWidget {
   const SleepGoalsEditor({super.key, required this.journal});
@@ -12,176 +16,194 @@ class SleepGoalsEditor extends StatefulWidget {
 }
 
 class _SleepGoalsEditorState extends State<SleepGoalsEditor> {
-  final _form = GlobalKey<FormState>();
-  late bool _duration = widget.journal.goals.durationMinutes != null;
-  late bool _schedule = widget.journal.goals.hasSchedule;
-  late final _minutes = TextEditingController(
-    text: widget.journal.goals.durationMinutes?.toString() ?? '',
-  );
-  late final _bed = TextEditingController(
-    text: widget.journal.goals.bedMinute == null
-        ? ''
-        : appClockMinute(widget.journal.goals.bedMinute!),
-  );
-  late final _wake = TextEditingController(
-    text: widget.journal.goals.wakeMinute == null
-        ? ''
-        : appClockMinute(widget.journal.goals.wakeMinute!),
-  );
-  late final _tolerance = TextEditingController(
-    text: widget.journal.goals.toleranceMinutes?.toString() ?? '',
-  );
+  late final _initial = widget.journal.goals;
+  late int _duration = _initial.durationMinutes ?? 480;
+  late int _bed =
+      _initial.bedMinute ??
+      widget.journal.bedHour * 60 + widget.journal.bedMinute;
+  late int _wake = _initial.wakeMinute ?? 420;
+  late int _tolerance = _initial.toleranceMinutes ?? 30;
+  late bool _useDuration = _initial.durationMinutes != null;
+  late bool _useBed = _initial.bedMinute != null;
+  late bool _useWake = _initial.wakeMinute != null;
   bool _saving = false;
   String? _error;
-  int? _time(String value) {
-    final match = RegExp(
-      r'^(\d{1,2}):(\d{2})\s*(am|pm)?$',
-      caseSensitive: false,
-    ).firstMatch(value.trim());
-    if (match == null) return null;
-    final hour = int.parse(match[1]!), minute = int.parse(match[2]!);
-    if (minute >= 60 || hour >= 24) return null;
-    final period = match[3]?.toLowerCase();
-    if (period == null) return hour * 60 + minute;
-    if (hour < 1 || hour > 12) return null;
-    return (hour % 12 + (period == 'pm' ? 12 : 0)) * 60 + minute;
-  }
 
-  String? _integer(String? raw, int min, int max) {
-    final number = int.tryParse(raw ?? '');
-    return number != null && number >= min && number <= max
-        ? null
-        : appStrings.wholeNumberFromTo(min, max);
-  }
-
-  @override
-  void dispose() {
-    for (final c in [_minutes, _bed, _wake, _tolerance]) {
-      c.dispose();
+  Future<void> _save() async {
+    setState(() => _saving = true);
+    try {
+      await widget.journal.setGoals(
+        SleepGoals(
+          durationMinutes: _useDuration ? _duration : null,
+          bedMinute: _useBed ? _bed : null,
+          wakeMinute: _useWake ? _wake : null,
+          toleranceMinutes: _useBed || _useWake ? _tolerance : null,
+        ),
+      );
+      if (mounted) Navigator.pop(context);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = e is PlatformException
+            ? e.message ?? context.strings.bedtimeNotScheduled
+            : context.strings.couldntSaveTheGoalTryAgain;
+      });
     }
-    super.dispose();
+  }
+
+  Widget _goal({
+    required String id,
+    required String title,
+    required int value,
+    required ValueChanged<int> update,
+    bool enabled = true,
+    ValueChanged<bool>? toggle,
+    int? durationMax,
+  }) {
+    Future<void> change() async {
+      final int? picked;
+      if (durationMax == null) {
+        final time = await editClock(
+          context,
+          TimeOfDay(hour: value ~/ 60, minute: value % 60),
+          title: title,
+        );
+        picked = time == null ? null : time.hour * 60 + time.minute;
+      } else {
+        picked = await editDuration(
+          context,
+          title: title,
+          initial: value,
+          max: durationMax,
+          min: id == 'duration' ? 1 : 0,
+        );
+      }
+      if (!mounted || picked == null) return;
+      final result = picked;
+      setState(() {
+        toggle?.call(true);
+        update(result);
+      });
+    }
+
+    return ListTile(
+      key: ValueKey('goal-$id'),
+      contentPadding: EdgeInsets.zero,
+      title: Text(title),
+      enabled: !_saving,
+      onTap: _saving ? null : change,
+      subtitle: enabled
+          ? Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    durationMax == null
+                        ? appClockMinute(value)
+                        : appDuration(value),
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      color: context.palette.morning,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Icon(
+                  Icons.edit_outlined,
+                  size: 18,
+                  color: context.palette.muted,
+                ),
+              ],
+            )
+          : null,
+      trailing: toggle == null
+          ? null
+          : Switch.adaptive(
+              key: ValueKey('enable-$id'),
+              value: enabled,
+              onChanged: _saving ? null : (v) => setState(() => toggle(v)),
+            ),
+    );
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(context.strings.myGoal)),
-    body: Form(
-      key: _form,
-      child: ListView(
-        padding:
-            MediaQuery.paddingOf(context).copyWith(top: 0) +
-            const EdgeInsets.all(20),
-        children: [
-          Text(context.strings.personalGoalPrivacy),
-          SwitchListTile.adaptive(
-            contentPadding: EdgeInsets.zero,
-            title: Text(context.strings.sleepDuration),
-            value: _duration,
-            onChanged: _saving ? null : (v) => setState(() => _duration = v),
+  Widget build(BuildContext context) {
+    final s = context.strings;
+    return Scaffold(
+      appBar: AppBar(title: Text(s.myGoal)),
+      body: SafeArea(
+        top: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 620),
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(22, 12, 22, 32),
+              children: [
+                Text(
+                  s.personalGoalPrivacy,
+                  style: TextStyle(color: context.palette.muted),
+                ),
+                const SizedBox(height: 12),
+                _goal(
+                  id: 'duration',
+                  title: s.sleepDuration,
+                  value: _duration,
+                  enabled: _useDuration,
+                  durationMax: 1440,
+                  update: (v) => _duration = v,
+                  toggle: (v) => _useDuration = v,
+                ),
+                const Divider(height: 32),
+                Text(
+                  s.regularSchedule,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                _goal(
+                  id: 'bed',
+                  title: s.goToBedAt,
+                  value: _bed,
+                  enabled: _useBed,
+                  toggle: (v) => _useBed = v,
+                  update: (v) => _bed = v,
+                ),
+                if (_useBed && widget.journal.reminder)
+                  Text(
+                    s.bedtimeReminderAt(appClockMinute(_bed)),
+                    style: TextStyle(color: context.palette.muted),
+                  ),
+                _goal(
+                  id: 'wake',
+                  title: s.wakeUpAt,
+                  value: _wake,
+                  enabled: _useWake,
+                  toggle: (v) => _useWake = v,
+                  update: (v) => _wake = v,
+                ),
+                if (_useBed || _useWake)
+                  _goal(
+                    id: 'tolerance',
+                    title: s.allowedVariation,
+                    value: _tolerance,
+                    durationMax: 720,
+                    update: (v) => _tolerance = v,
+                  ),
+                if (_error != null)
+                  Text(
+                    _error!,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                const SizedBox(height: 24),
+                FilledButton(
+                  onPressed: _saving ? null : _save,
+                  child: Text(s.saveGoal),
+                ),
+              ],
+            ),
           ),
-          if (_duration)
-            TextFormField(
-              controller: _minutes,
-              keyboardType: TextInputType.number,
-              decoration: InputDecoration(
-                labelText: context.strings.targetDuration,
-                suffixText: context.strings.min,
-              ),
-              validator: (v) => _integer(v, 1, 1440),
-            ),
-          const SizedBox(height: 24),
-          SwitchListTile.adaptive(
-            contentPadding: EdgeInsets.zero,
-            title: Text(context.strings.regularSchedule),
-            value: _schedule,
-            onChanged: _saving ? null : (v) => setState(() => _schedule = v),
-          ),
-          if (_schedule) ...[
-            TextFormField(
-              controller: _bed,
-              keyboardType: localeUsesDayPeriod
-                  ? TextInputType.text
-                  : TextInputType.datetime,
-              decoration: InputDecoration(
-                labelText: context.strings.goToBedAt,
-                hintText: localeUsesDayPeriod
-                    ? appClock(19, 30)
-                    : context.strings.hhMm,
-              ),
-              validator: (v) => _time(v ?? '') == null
-                  ? context.strings.enterATimeFrom0000To
-                  : null,
-            ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _wake,
-              keyboardType: localeUsesDayPeriod
-                  ? TextInputType.text
-                  : TextInputType.datetime,
-              decoration: InputDecoration(
-                labelText: context.strings.wakeUpAt,
-                hintText: localeUsesDayPeriod
-                    ? appClock(19, 30)
-                    : context.strings.hhMm,
-              ),
-              validator: (v) => _time(v ?? '') == null
-                  ? context.strings.enterATimeFrom0000To
-                  : null,
-            ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _tolerance,
-              keyboardType: TextInputType.number,
-              decoration: InputDecoration(
-                labelText: context.strings.allowedVariation,
-                suffixText: context.strings.min,
-              ),
-              validator: (v) => _integer(v, 0, 720),
-            ),
-            const SizedBox(height: 16),
-            Text(context.strings.bedtimeComparisonHint),
-          ],
-          if (_error != null)
-            Text(
-              _error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-          const SizedBox(height: 24),
-          FilledButton(
-            onPressed: _saving
-                ? null
-                : () async {
-                    if (!_form.currentState!.validate()) return;
-                    setState(() => _saving = true);
-                    try {
-                      await widget.journal.setGoals(
-                        SleepGoals(
-                          durationMinutes: _duration
-                              ? int.parse(_minutes.text)
-                              : null,
-                          bedMinute: _schedule ? _time(_bed.text) : null,
-                          wakeMinute: _schedule ? _time(_wake.text) : null,
-                          toleranceMinutes: _schedule
-                              ? int.parse(_tolerance.text)
-                              : null,
-                        ),
-                      );
-                      if (context.mounted) {
-                        Navigator.pop(context);
-                      }
-                    } catch (_) {
-                      if (mounted) {
-                        setState(() {
-                          _saving = false;
-                          _error = context.strings.couldntSaveTheGoalTryAgain;
-                        });
-                      }
-                    }
-                  },
-            child: Text(context.strings.saveGoal),
-          ),
-        ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

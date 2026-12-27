@@ -7,6 +7,7 @@ import '../../services/appearance_settings.dart';
 import '../../services/native_extras.dart';
 import '../../services/sleep_journal.dart';
 import '../../services/sync_service.dart';
+import '../../widgets/choice_field.dart';
 import '../alarms/device_check_screen.dart';
 import '../challenges/phrase_settings.dart';
 import '../sleep/sleep_goals_editor.dart';
@@ -62,23 +63,18 @@ class SettingsScreen extends StatelessWidget {
                 padding: const EdgeInsets.fromLTRB(22, 0, 22, 32),
                 children: [
                   group(s.appearanceGroup),
-                  DropdownButtonFormField<ThemeMode>(
+                  ChoiceField<ThemeMode>(
                     key: const ValueKey('toggle-theme'),
-                    initialValue: appearance.mode,
-                    isExpanded: true,
-                    decoration: InputDecoration(labelText: s.themeSetting),
-                    items: [
-                      for (final (mode, title) in [
-                        (ThemeMode.system, s.systemThemeOption),
-                        (ThemeMode.light, s.lightTheme),
-                        (ThemeMode.dark, s.darkTheme),
-                      ])
-                        DropdownMenuItem(value: mode, child: Text(title)),
-                    ],
+                    label: s.themeSetting,
+                    value: appearance.mode,
+                    options: {
+                      ThemeMode.system: s.systemThemeOption,
+                      ThemeMode.light: s.lightTheme,
+                      ThemeMode.dark: s.darkTheme,
+                    },
                     onChanged: appearance.saving
                         ? null
                         : (value) async {
-                            if (value == null) return;
                             try {
                               await appearance.select(value);
                             } catch (_) {
@@ -194,24 +190,17 @@ class _LanguageSetting extends StatelessWidget {
     }
     return ValueListenableBuilder(
       valueListenable: language,
-      builder: (context, selected, _) => DropdownButtonFormField<String>(
-        key: ValueKey(selected),
-        initialValue: selected?.languageCode ?? '',
-        decoration: InputDecoration(labelText: context.strings.appLanguage),
-        isExpanded: true,
-        items: [
-          DropdownMenuItem(
-            value: '',
-            child: Text(context.strings.systemLanguage),
-          ),
-          const DropdownMenuItem(value: 'en', child: Text('English')),
-          const DropdownMenuItem(value: 'ru', child: Text('Русский')),
-        ],
-        onChanged: (code) => change(
-          () => language.select(
-            code == null || code.isEmpty ? null : Locale(code),
-          ),
-        ),
+      builder: (context, selected, _) => ChoiceField<String>(
+        key: const ValueKey('select-language'),
+        label: context.strings.appLanguage,
+        value: selected?.languageCode ?? '',
+        options: {
+          '': context.strings.systemLanguage,
+          'en': 'English',
+          'ru': 'Русский',
+        },
+        onChanged: (code) =>
+            change(() => language.select(code.isEmpty ? null : Locale(code))),
       ),
     );
   }

@@ -66,7 +66,9 @@ class _TimeComposerState extends State<TimeComposer> {
   @override
   void didUpdateWidget(TimeComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.time != widget.time) {
+    // Two keystrokes can arrive before a frame. Do not let an earlier
+    // valid prefix from the parent replace the newer invalid text.
+    if (oldWidget.time != widget.time && _readFields() != null) {
       if (int.tryParse(_hour.text) != _displayHour(widget.time)) {
         _hour.text = _hourText(widget.time);
       }
@@ -85,17 +87,33 @@ class _TimeComposerState extends State<TimeComposer> {
     super.dispose();
   }
 
-  bool get _valid =>
-      _validHour(int.tryParse(_hour.text)) &&
-      int.tryParse(_minute.text) != null &&
-      int.parse(_minute.text) < 60;
-  void _setTime(TimeOfDay time) {
+  TimeOfDay? _readFields([TimeOfDay? periodSource]) {
+    final hour = int.tryParse(_hour.text);
+    final minute = int.tryParse(_minute.text);
+    if (hour == null || !_validHour(hour) || minute == null || minute >= 60) {
+      return null;
+    }
+    return TimeOfDay(
+      hour: _twelveHour
+          ? hour % 12 + (periodSource ?? widget.time).periodOffset
+          : hour,
+      minute: minute,
+    );
+  }
+
+  void _report(TimeOfDay? time) {
+    widget.onValidityChanged?.call(time != null);
+    if (time != null) widget.onChanged(time);
+  }
+
+  void _setTime(TimeOfDay time, {bool? minutes}) {
     setState(() {
-      _hour.text = _hourText(time);
-      _minute.text = time.minute.toString().padLeft(2, '0');
+      if (minutes != true) _hour.text = _hourText(time);
+      if (minutes != false) {
+        _minute.text = time.minute.toString().padLeft(2, '0');
+      }
     });
-    widget.onValidityChanged?.call(true);
-    widget.onChanged(time);
+    _report(_readFields(time));
   }
 
   void _step(bool minutes, int delta) {
@@ -104,6 +122,7 @@ class _TimeComposerState extends State<TimeComposer> {
       minutes
           ? widget.time.replacing(minute: (widget.time.minute + delta) % 60)
           : widget.time.replacing(hour: (widget.time.hour + delta) % 24),
+      minutes: minutes,
     );
   }
 
@@ -157,22 +176,23 @@ class _TimeComposerState extends State<TimeComposer> {
           onTap: () => setState(() => _minutes = minutes),
           onChanged: (text) {
             setState(() {});
-            widget.onValidityChanged?.call(_valid);
-            final value = int.tryParse(text);
-            if (value != null && (minutes ? value < 60 : _validHour(value))) {
-              widget.onChanged(
-                minutes
-                    ? widget.time.replacing(minute: value)
-                    : widget.time.replacing(hour: _wallHour(value)),
-              );
-              if (!minutes && text.length == 2) {
-                setState(() => _minutes = true);
-                _minuteFocus.requestFocus();
-              }
+            _report(_readFields());
+            if (!minutes &&
+                text.length == 2 &&
+                _validHour(int.tryParse(text))) {
+              setState(() => _minutes = true);
+              _minuteFocus.requestFocus();
             }
           },
           onEditingComplete: () {
-            _setTime(widget.time);
+            // The previous valid value may only be the first digit of an
+            // invalid edit. Keyboard Done must not silently restore it.
+            final entered = _readFields();
+            if (entered == null) {
+              _report(null);
+              return;
+            }
+            _setTime(entered);
             if (minutes) {
               FocusScope.of(context).unfocus();
             } else {
@@ -217,14 +237,11 @@ class _TimeComposerState extends State<TimeComposer> {
               ),
             ],
             selected: {widget.time.period},
-            onSelectionChanged: widget.enabled
+            onSelectionChanged: widget.enabled && _readFields() != null
                 ? (period) => _setTime(
                     widget.time.replacing(
                       hour:
-                          (_validHour(int.tryParse(_hour.text))
-                                  ? int.parse(_hour.text)
-                                  : widget.time.hour) %
-                              12 +
+                          int.parse(_hour.text) % 12 +
                           (period.single == DayPeriod.pm ? 12 : 0),
                     ),
                   )
@@ -271,6 +288,7 @@ class _TimeComposerState extends State<TimeComposer> {
                 widget.time.replacing(
                   minute: (angle / (2 * pi) * 60).round() % 60,
                 ),
+                minutes: true,
               );
             } else {
               final hour = (angle / (2 * pi) * 12).round() % 12;
@@ -280,6 +298,7 @@ class _TimeComposerState extends State<TimeComposer> {
                       ? _wallHour(hour)
                       : hour + (vector.distance < size * .31 ? 12 : 0),
                 ),
+                minutes: false,
               );
             }
           }
@@ -403,6 +422,7 @@ Future<TimeOfDay?> editClock(
   DateTime Function(TimeOfDay)? nextAt,
   DateTime Function()? now,
   ValueChanged<TimeOfDay>? onSettings,
+  ValueChanged<TimeOfDay?>? onDraftChanged,
 }) => showModalBottomSheet<TimeOfDay>(
   context: context,
   isScrollControlled: true,
@@ -413,6 +433,7 @@ Future<TimeOfDay?> editClock(
     nextAt: nextAt,
     now: now ?? DateTime.now,
     onSettings: onSettings,
+    onDraftChanged: onDraftChanged,
   ),
 );
 
@@ -423,12 +444,14 @@ class _ClockSheet extends StatefulWidget {
     required this.now,
     this.nextAt,
     this.onSettings,
+    this.onDraftChanged,
   });
   final TimeOfDay initial;
   final String title;
   final DateTime Function(TimeOfDay)? nextAt;
   final DateTime Function() now;
   final ValueChanged<TimeOfDay>? onSettings;
+  final ValueChanged<TimeOfDay?>? onDraftChanged;
   @override
   State<_ClockSheet> createState() => _ClockSheetState();
 }
@@ -440,6 +463,7 @@ class _ClockSheetState extends State<_ClockSheet> {
   @override
   void initState() {
     super.initState();
+    if (widget.nextAt == null) return;
     _ticker = Timer.periodic(const Duration(seconds: 20), (_) {
       if (mounted) setState(() {});
     });
@@ -464,17 +488,25 @@ class _ClockSheetState extends State<_ClockSheet> {
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 16),
               child: Text(
-                context.strings.ringsIn(
-                  remainingLabel(widget.nextAt!(_time), widget.now()),
-                ),
+                _valid
+                    ? context.strings.ringsIn(
+                        remainingLabel(widget.nextAt!(_time), widget.now()),
+                      )
+                    : context.strings.finishEnteringTheTime,
                 key: const ValueKey('time-remaining'),
                 style: TextStyle(color: context.palette.morning),
               ),
             ),
           TimeComposer(
             time: _time,
-            onValidityChanged: (valid) => setState(() => _valid = valid),
-            onChanged: (value) => setState(() => _time = value),
+            onValidityChanged: (valid) {
+              setState(() => _valid = valid);
+              if (!valid) widget.onDraftChanged?.call(null);
+            },
+            onChanged: (value) {
+              setState(() => _time = value);
+              widget.onDraftChanged?.call(_valid ? value : null);
+            },
           ),
         ],
       ),

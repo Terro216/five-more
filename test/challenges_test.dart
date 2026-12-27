@@ -35,7 +35,7 @@ void main() {
           expect(pattern.cells, hasLength([3, 5, 8, 11][difficulty.index]));
           expect(
             pattern.previewDuration.inMilliseconds,
-            [5000, 4000, 3000, 2500][difficulty.index],
+            [5000, 4000, 3000, 2000][difficulty.index],
           );
           expect(pattern.cells.length, lessThan(pattern.cellCount));
           expect(
@@ -104,6 +104,7 @@ void main() {
         final random = Random(42);
         final pairs = <(StroopTarget, StroopTarget)>{};
         var differentInk = false;
+        var absent = 0;
         StroopTarget? previous;
         for (var round = 0; round < 200; round++) {
           final question = generateStroopQuestion(random, difficulty);
@@ -116,17 +117,26 @@ void main() {
             expect(question.buttons, StroopButtons.labels);
           }
           expect(question.ink, isNot(question.word));
-          final answer = question.choices.where(question.accepts).single;
-          expect(
-            question.byInk ? answer.ink : answer.name,
-            question.target == StroopTarget.ink ? question.ink : question.word,
-          );
+          final answers = question.choices.where(question.accepts);
+          expect(answers.length + (question.acceptsNone ? 1 : 0), 1);
+          if (question.acceptsNone) {
+            absent++;
+          } else {
+            final answer = answers.single;
+            expect(
+              question.byInk ? answer.ink : answer.name,
+              question.target == StroopTarget.ink
+                  ? question.ink
+                  : question.word,
+            );
+          }
           differentInk |= question.choices.any(
             (choice) => choice.name != choice.ink,
           );
           if (previous != null) pairs.add((previous, question.target));
           previous = question.target;
         }
+        expect(absent, inInclusiveRange(1, 199));
         final targets = advanced ? StroopTarget.values : [StroopTarget.ink];
         expect(pairs, {
           for (final a in targets)
@@ -169,6 +179,14 @@ void main() {
                 : 1;
             for (final ink in inks.toSet()) {
               expect(inks.where((c) => c == ink), hasLength(copies));
+            }
+            if (q.acceptsNone) {
+              final target = q.target == StroopTarget.ink ? q.ink : q.word;
+              expect(
+                q.choices.map((c) => q.byInk ? c.ink : c.name),
+                isNot(contains(target)),
+              );
+              continue;
             }
             final correct = q.choices.where(q.accepts).single;
             final target = q.target == StroopTarget.ink ? q.ink : q.word;
@@ -220,6 +238,49 @@ void main() {
     });
   });
 
+  testWidgets('changing level in practice immediately restarts the same task', (
+    tester,
+  ) async {
+    final select = find.byKey(const ValueKey('practice-difficulty'));
+    for (final practice in [true, false]) {
+      await tester.pumpWidget(
+        MaterialApp(
+          key: UniqueKey(),
+          home: ChallengeScreen(
+            kind: ChallengeKind.memory,
+            difficulty: ChallengeDifficulty.easy,
+            practice: practice,
+            onComplete: () => fail('Changing level must never complete a task'),
+            onEmergencyExit: () {},
+          ),
+        ),
+      );
+      if (!practice) {
+        expect(select, findsNothing);
+        expect(find.text('Проблема с заданием'), findsOneWidget);
+        continue;
+      }
+      expect(find.byKey(const ValueKey('memory-cell-35')), findsNothing);
+      await tester.tap(select);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ChallengeDifficulty.extreme.label));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('memory-cell-35')), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('Повтори рисунок'), findsOneWidget);
+      expect(find.text('Посмотреть ещё раз'), findsNothing);
+      await tester.tap(select);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ChallengeDifficulty.easy.label));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('memory-cell-35')), findsNothing);
+      expect(find.text('Запомни рисунок'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('Запомни рисунок'), findsOneWidget);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('practice math renders answers without stopping a live alarm', (
     tester,
   ) async {
@@ -234,7 +295,7 @@ void main() {
         ),
       ),
     );
-    expect(find.text('Пробный подъём'), findsOneWidget);
+    expect(find.byKey(const ValueKey('practice-difficulty')), findsOneWidget);
     expect(find.byType(FilledButton), findsNWidgets(4));
     expect(find.text('Проблема с заданием'), findsNothing);
     expect(completed, isFalse);
@@ -262,14 +323,15 @@ void main() {
     expect(exited, isTrue);
   });
 
-  testWidgets('solving all steps completes exactly once', (tester) async {
+  testWidgets('solving all steps of a ring completes exactly once', (
+    tester,
+  ) async {
     var completions = 0;
     await tester.pumpWidget(
       MaterialApp(
         home: ChallengeScreen(
           kind: ChallengeKind.math,
           difficulty: ChallengeDifficulty.easy,
-          practice: true,
           onComplete: () => completions += 1,
         ),
       ),
@@ -289,10 +351,76 @@ void main() {
       await tester.pump(const Duration(milliseconds: 500));
     }
     expect(completions, 1);
+    expect(find.byKey(const ValueKey('practice-result')), findsNothing);
     await tester.pump(const Duration(seconds: 2));
     expect(completions, 1);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'practice shows active time and mistakes, retries and offers the next level',
+    (tester) async {
+      var completions = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ChallengeScreen(
+            kind: ChallengeKind.math,
+            difficulty: ChallengeDifficulty.easy,
+            practice: true,
+            onComplete: () => completions++,
+          ),
+        ),
+      );
+      Future<void> answer({bool wrong = false}) async {
+        final expression = find.byWidgetPredicate(
+          (w) => w is Text && RegExp(r'^\d+ [ +−] \d+').hasMatch(w.data ?? ''),
+        );
+        final correct = evaluateMath(tester.widget<Text>(expression).data!);
+        final choice = find
+            .byWidgetPredicate(
+              (w) =>
+                  w is Text &&
+                  int.tryParse(w.data ?? '') != null &&
+                  (w.data == '$correct') != wrong,
+            )
+            .first;
+        await tester.ensureVisible(choice);
+        await tester.tap(choice);
+        await tester.pump();
+        if (!wrong) await tester.pump(const Duration(milliseconds: 500));
+      }
+
+      await tester.pump(const Duration(seconds: 1));
+      await answer(wrong: true);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump(const Duration(minutes: 5));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(seconds: 2));
+      await answer();
+      await answer();
+      final result = find.byKey(const ValueKey('practice-result'));
+      expect(result, findsOneWidget);
+      expect(find.text('Время · 0:03'), findsOneWidget);
+      expect(find.text('Ошибок · 1'), findsOneWidget);
+      expect(completions, 0);
+      await tester.pump(const Duration(seconds: 20));
+      await tester.tap(find.text('Попробовать ещё раз'));
+      await tester.pump();
+      expect(find.text('1 / 2'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 4));
+      await answer();
+      await answer();
+      expect(find.text('Время · 0:04'), findsOneWidget);
+      expect(find.text('Ошибок · 0'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('practice-harder')));
+      await tester.pumpAndSettle();
+      expect(result, findsNothing);
+      expect(find.text(ChallengeDifficulty.medium.label), findsOneWidget);
+      expect(find.text('1 / 3'), findsOneWidget);
+      expect(completions, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('memory preview can be dismissed without waiting', (
     tester,

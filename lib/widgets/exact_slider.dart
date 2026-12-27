@@ -14,12 +14,16 @@ class ExactSlider extends StatefulWidget {
     required this.max,
     required this.onChanged,
     this.sliderMax,
+    this.steps,
     this.enabled = true,
     this.onValidityChanged,
   });
   final String label, unit;
   final int value, min, max;
   final int? sliderMax;
+
+  /// Optional increasing stops for the thumb. Text input keeps the full range.
+  final List<int>? steps;
   final bool enabled;
   final ValueChanged<int> onChanged;
   final ValueChanged<bool>? onValidityChanged;
@@ -33,7 +37,9 @@ class _ExactSliderState extends State<ExactSlider> {
   @override
   void didUpdateWidget(ExactSlider oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.value != widget.value && _text.text != '${widget.value}') {
+    // A changed parent limit retires any validation against the old range.
+    if (oldWidget.max != widget.max ||
+        (oldWidget.value != widget.value && _text.text != '${widget.value}')) {
       _text.text = '${widget.value}';
       _valid = true;
     }
@@ -56,6 +62,13 @@ class _ExactSliderState extends State<ExactSlider> {
   @override
   Widget build(BuildContext context) {
     final sliderMax = widget.sliderMax ?? widget.max;
+    final steps = widget.steps;
+    final value = widget.value.clamp(widget.min, sliderMax);
+    final position = steps == null
+        ? value
+        : steps.indexWhere((step) => step >= value);
+    final divisions = steps == null ? sliderMax - widget.min : steps.length - 1;
+    int toValue(double v) => steps == null ? v.round() : steps[v.round()];
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 10),
       child: Column(
@@ -76,14 +89,18 @@ class _ExactSliderState extends State<ExactSlider> {
             onChanged: _validate,
           ),
           Slider(
-            value: widget.value.clamp(widget.min, sliderMax).toDouble(),
-            min: widget.min.toDouble(),
-            max: sliderMax.toDouble(),
-            divisions: sliderMax - widget.min,
+            value: position.toDouble(),
+            min: steps == null ? widget.min.toDouble() : 0,
+            max: steps == null
+                ? sliderMax.toDouble()
+                : (steps.length - 1).toDouble(),
+            divisions: divisions > 0 ? divisions : null,
+            semanticFormatterCallback: (v) =>
+                '${v == position ? widget.value : toValue(v)} ${widget.unit}',
             label: '${widget.value} ${widget.unit}',
-            onChanged: widget.enabled
+            onChanged: widget.enabled && divisions > 0
                 ? (v) {
-                    final value = v.round();
+                    final value = toValue(v);
                     _text.text = '$value';
                     setState(() => _valid = true);
                     widget.onValidityChanged?.call(true);

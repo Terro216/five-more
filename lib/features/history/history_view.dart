@@ -8,7 +8,6 @@ import '../../l10n/strings.dart';
 import '../../models/alarm.dart';
 import '../../models/morning_stats.dart';
 import '../../models/sleep_entry.dart';
-import '../../models/sleep_goals.dart';
 import '../../services/local_database.dart';
 import '../../services/sleep_journal.dart';
 import '../../services/sync_service.dart';
@@ -484,7 +483,10 @@ class _HistoryViewState extends State<HistoryView> {
             ]
           : _daily(summary['wakeDays'] as List, 'value');
       final remoteSleep = summary?['sleepDays'] as List?;
-      final episodes = remoteSleep == null
+      final usePhoneSleep =
+          remoteSleep == null || (remoteSleep.isEmpty && sleep.isNotEmpty);
+      final durationGoal = widget.journal.goals.durationMinutes;
+      final episodes = usePhoneSleep
           ? [
               for (final e in sleep)
                 if (e.hours > 0 && e.hours <= 48)
@@ -609,12 +611,14 @@ class _HistoryViewState extends State<HistoryView> {
                       : context.strings.syncedChartScope,
                   style: TextStyle(color: context.palette.muted, fontSize: 12),
                 ),
-                if (_stats != null && summary?['eventCount'] is int)
+                if ((_stats, summary?['eventCount']) case (
+                  final local?,
+                  final int count,
+                ))
                   note(
-                    strings.archiveCoverage(
-                      stats.eventCount,
-                      summary!['eventCount'] as int,
-                    ),
+                    local.eventCount == count
+                        ? strings.matchingEventCounts(count)
+                        : strings.archiveCoverage(local.eventCount, count),
                   ),
                 if (_legacy) note(strings.olderSummary),
                 if (_zoneFallback) note(strings.missingTimeZone),
@@ -724,16 +728,38 @@ class _HistoryViewState extends State<HistoryView> {
                 ),
                 _goals(sleep, cutoff, until),
                 if (summary != null)
-                  note(_cached ? strings.cachedSleep : strings.syncedSleep),
-                if (sleepPoints.isEmpty)
-                  note(strings.noSleepRatingsYet)
-                else ...[
+                  note(
+                    usePhoneSleep
+                        ? strings.sleepFromPhone
+                        : _cached
+                        ? strings.cachedSleep
+                        : strings.syncedSleep,
+                  ),
+                if (sleepPoints.isEmpty) ...[
+                  if (durationGoal != null)
+                    Text(
+                      '${strings.targetDuration} · ${appDuration(durationGoal)}',
+                    ),
+                  note(
+                    durationGoal == null
+                        ? strings.noSleepRatingsYet
+                        : strings.noRatingsToCompareYet,
+                  ),
+                ] else ...[
+                  Text(
+                    strings.sleepDuration,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
                   DataPlot(
                     points: sleepPoints,
                     unit: strings.hrEstimatedSleep,
                     color: context.palette.blue,
+                    duration: PlotDuration.hours,
+                    target: durationGoal == null ? null : durationGoal / 60,
                     connect: false,
                   ),
+                  if (durationGoal != null)
+                    note(strings.sleepDurationChartHint),
                   for (final quality in [true, false]) ...[
                     const SizedBox(height: 20),
                     _heading(
@@ -853,57 +879,40 @@ class _HistoryViewState extends State<HistoryView> {
         .where((e) => e.bedSource == 'manual' || e.wakeSource == 'manual')
         .length;
     final regime = <ChartPoint>[];
-    var outside = 0, unknownBed = 0;
+    var outside = 0, missing = 0;
+    final bedGoal = goals.bedMinute, wakeGoal = goals.wakeMinute;
+    // Keep naps out of the usual schedule window without excluding a
+    // deviation explicitly allowed by the user.
+    final window = max(360, goals.toleranceMinutes ?? 0);
     if (goals.hasSchedule) {
       for (final entry in eligible) {
         final zone = widget.journal.sleepTimezones[entry.occurrenceId];
-        final wakeOffset = zone is Map
-            ? zone['wakeOffsetMinutes'] as int?
-            : null;
-        final bedOffset = zone is Map ? zone['bedOffsetMinutes'] as int? : null;
-        if (wakeOffset == null ||
-            bedOffset == null ||
-            zone['bedAt'] != entry.bedAt.millisecondsSinceEpoch ||
-            zone['wakeAt'] != entry.wokeAt.millisecondsSinceEpoch) {
-          unknownBed++;
-          continue;
-        }
-        final wake = SleepGoals.wallTime(entry.wokeAt, wakeOffset);
-        final wakeDistance = SleepGoals.clockDistance(
-          wake.hour * 60 + wake.minute,
-          goals.wakeMinute!,
-        );
-        // Keep off-schedule sleep separate instead of calling a daytime nap a
-        // failed night. The window is explicit in the caption.
-        if (wakeDistance > 360) {
-          outside++;
-          continue;
-        }
         final estimate = widget.journal.sleepEstimates[entry.occurrenceId];
         final latency = estimate is Map
             ? estimate['fallingAsleepMinutes'] as int?
             : null;
-        if (latency == null ||
-            zone['bedtimeAt'] !=
-                SleepGoals.estimatedBedtime(
-                  entry.bedAt,
-                  latency,
-                ).millisecondsSinceEpoch) {
-          unknownBed++;
+        final (bedDistance, wakeDistance) = goals.deviations(
+          asleep: entry.bedAt,
+          awake: entry.wokeAt,
+          latency: latency,
+          zone: zone is Map ? zone : null,
+        );
+        // Keep the wake window when both goals exist. A bedtime-only goal
+        // uses its own window, without relying on an unrelated wake offset.
+        final anchor = wakeGoal == null ? bedDistance : wakeDistance;
+        if (anchor != null && anchor > window) {
+          outside++;
           continue;
         }
-        final bed = SleepGoals.wallTime(
-          SleepGoals.estimatedBedtime(entry.bedAt, latency),
-          bedOffset,
-        );
-        final bedDistance = SleepGoals.clockDistance(
-          bed.hour * 60 + bed.minute,
-          goals.bedMinute!,
-        );
+        if ((bedGoal != null && bedDistance == null) ||
+            (wakeGoal != null && wakeDistance == null)) {
+          missing++;
+          continue;
+        }
         regime.add((
           day: entry.wokeAt.toLocal(),
           label: appDateTime(entry.wokeAt.toLocal()),
-          value: max(bedDistance, wakeDistance).toDouble(),
+          value: max(bedDistance ?? 0, wakeDistance ?? 0).toDouble(),
         ));
       }
     }
@@ -950,58 +959,48 @@ class _HistoryViewState extends State<HistoryView> {
             ),
             style: TextStyle(color: context.palette.muted, fontSize: 12),
           ),
-          if (goals.durationMinutes != null) ...[
-            const SizedBox(height: 12),
-            Text(appStrings.targetDurationMin(goals.durationMinutes!)),
-            if (eligible.isEmpty)
-              Text(appStrings.noRatingsToCompareYet)
-            else
-              DataPlot(
-                points: eligible
-                    .map(
-                      (e) => (
-                        day: e.wokeAt.toLocal(),
-                        label: appDateTime(e.wokeAt.toLocal()),
-                        value: e.hours,
-                      ),
-                    )
-                    .toList(),
-                unit: appStrings.hr,
-                color: context.palette.blue,
-                target: goals.durationMinutes! / 60,
-                connect: false,
-              ),
-            Text(
-              appStrings.sleepDurationChartHint,
-              style: TextStyle(color: context.palette.muted, fontSize: 12),
-            ),
-          ],
           if (goals.hasSchedule) ...[
             const SizedBox(height: 16),
             Text(
-              appStrings.scheduleMin(
-                appClockMinute(goals.bedMinute!),
-                appClockMinute(goals.wakeMinute!),
-                goals.toleranceMinutes!,
-              ),
+              [
+                if (bedGoal != null)
+                  '${appStrings.goToBedAt} ${appClockMinute(bedGoal)}',
+                if (wakeGoal != null)
+                  '${appStrings.wakeUpAt} ${appClockMinute(wakeGoal)}',
+                '±${appDuration(goals.toleranceMinutes!)}',
+              ].join(' · '),
             ),
-            Text(appStrings.scheduleDeviationDescription),
+            if (bedGoal != null && wakeGoal != null)
+              Text(appStrings.scheduleDeviationDescription)
+            else
+              Text(
+                wakeGoal != null
+                    ? appStrings.wakeDeviation
+                    : appStrings.bedDeviation,
+              ),
             if (regime.isNotEmpty)
               DataPlot(
                 points: regime,
                 unit: appStrings.min,
                 color: context.palette.morning,
                 target: goals.toleranceMinutes!.toDouble(),
+                duration: PlotDuration.minutes,
                 connect: false,
               ),
             Text(
-              appStrings.regularityCoverage(regime.length, outside, unknownBed),
+              appStrings.regularityCoverage(
+                regime.length,
+                outside,
+                missing,
+                appDuration(window),
+              ),
               style: TextStyle(color: context.palette.muted, fontSize: 12),
             ),
-            Text(
-              appStrings.bedtimeEstimateMethod,
-              style: TextStyle(color: context.palette.muted, fontSize: 12),
-            ),
+            if (bedGoal != null)
+              Text(
+                appStrings.bedtimeEstimateMethod,
+                style: TextStyle(color: context.palette.muted, fontSize: 12),
+              ),
           ],
           const SizedBox(height: 24),
         ],

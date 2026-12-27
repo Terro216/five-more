@@ -176,7 +176,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('training uses the selected later ring and survives large text', (
+  testWidgets('escalation controls no longer offer an editor practice run', (
     tester,
   ) async {
     final gateway = FakeAlarmGateway()..nativeAlarms[_alarm.id] = _alarm;
@@ -186,66 +186,18 @@ void main() {
     addTearDown(controller.dispose);
     await controller.initialize(startPolling: false);
     await _openEditor(tester, controller, _alarm, width: 320, textScale: 1.5);
-
-    final selector = find.byWidgetPredicate(
-      (widget) =>
-          widget is DropdownButtonFormField<int> &&
-          widget.key != const ValueKey('volume-ramp'),
-    );
-    await _tapScrolled(tester, selector);
-    await tester.tap(find.text('После 2 переносов · Сложно').last);
-    await tester.pumpAndSettle();
-    await _tapScrolled(tester, find.byKey(const ValueKey('practice-alarm')));
-    final challenge = tester.widget<ChallengeScreen>(
-      find.byType(ChallengeScreen),
-    );
-    expect(challenge.difficulty, ChallengeDifficulty.hard);
-    expect(challenge.practice, isTrue);
-    expect(gateway.snoozeCalls, isEmpty);
-    expect(gateway.dismissCalls, isEmpty);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
-
-  testWidgets('turning escalation off resets training to the base level', (
-    tester,
-  ) async {
-    final gateway = FakeAlarmGateway()..nativeAlarms[_alarm.id] = _alarm;
-    final storage = MemoryAlarmStorage()
-      ..snapshot = const AlarmSnapshot(alarms: [_alarm]);
-    final controller = AlarmController(gateway: gateway, storage: storage);
-    addTearDown(controller.dispose);
-    await controller.initialize(startPolling: false);
-    await _openEditor(tester, controller, _alarm);
-
     await _tapScrolled(
       tester,
-      find.byWidgetPredicate(
-        (widget) =>
-            widget is DropdownButtonFormField<int> &&
-            widget.key != const ValueKey('volume-ramp'),
-      ),
+      find.byKey(const ValueKey('escalate-on-snooze')),
     );
-    await tester.tap(find.text('После 2 переносов · Сложно').last);
-    await tester.pumpAndSettle();
-    final toggle = find.byKey(const ValueKey('escalate-on-snooze'));
-    await tester.ensureVisible(toggle);
-    await tester.pumpAndSettle();
-    await tester.tap(toggle);
-    await tester.pumpAndSettle();
-    expect(
-      find.byWidgetPredicate(
-        (widget) =>
-            widget is DropdownButtonFormField<int> &&
-            widget.key != const ValueKey('volume-ramp'),
-      ),
-      findsNothing,
+    await _tapScrolled(
+      tester,
+      find.byKey(const ValueKey('escalate-on-snooze')),
     );
-    await _tapScrolled(tester, find.byKey(const ValueKey('practice-alarm')));
-    expect(
-      tester.widget<ChallengeScreen>(find.byType(ChallengeScreen)).difficulty,
-      ChallengeDifficulty.easy,
-    );
+    expect(find.byKey(const ValueKey('practice-alarm')), findsNothing);
+    expect(find.byType(DropdownButtonFormField<int>), findsNothing);
+    expect(gateway.snoozeCalls, isEmpty);
+    expect(gateway.dismissCalls, isEmpty);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

@@ -93,8 +93,21 @@ void main() {
           await tester.pumpAndSettle();
         }
 
-        await tapText('Идентификатор аккаунта');
-        await tapText('Скопировать');
+        final account = find.byType(SelectableText);
+        await tester.scrollUntilVisible(
+          account,
+          180,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(
+          tester.widget<SelectableText>(account).data,
+          'synthetic-account-for-ui-check',
+        );
+        final copy = find.byTooltip('Скопировать');
+        await tester.ensureVisible(copy);
+        await tester.pumpAndSettle();
+        await tester.tap(copy);
+        await tester.pumpAndSettle();
         expect(clipboard, 'synthetic-account-for-ui-check');
         expect(revocations, 0);
         await tapText('Выйти на этом телефоне');

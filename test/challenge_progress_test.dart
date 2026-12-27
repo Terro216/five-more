@@ -82,10 +82,15 @@ void main() {
                     appStrings.theWordIsTheInkIsChoose(word.label, ink.label))
                   (word, ink),
           ].single;
-          final answer =
-              find.text(appStrings.whatWordIsWritten).evaluate().isNotEmpty
-              ? word
-              : ink;
+          final wordPrompt = [
+            appStrings.whatWordIsWritten,
+            appStrings.readTheWord,
+            appStrings.whichColorIsNamed,
+            appStrings.matchTheText,
+            appStrings.readTheLetters,
+            appStrings.ignoreTheInk,
+          ].any((prompt) => find.text(prompt).evaluate().isNotEmpty);
+          final answer = wordPrompt ? word : ink;
 
           final colors = tester
               .widgetList<FilledButton>(options)
@@ -106,7 +111,7 @@ void main() {
           }
           final other = answer == word ? ink : word;
           final expected = (round == 2 ? other : answer).label;
-          final target = byInk
+          final match = byInk
               ? find.ancestor(
                   of: find.byWidgetPredicate(
                     (w) =>
@@ -120,6 +125,9 @@ void main() {
                   matching: options,
                 )
               : find.widgetWithText(FilledButton, expected);
+          final none = find.byKey(const ValueKey('stroop-none'));
+          expect(none, findsOneWidget);
+          final target = match.evaluate().isEmpty ? none : match;
           await tester.ensureVisible(target);
           await tester.pumpAndSettle();
           expect(target.hitTestable(), findsOneWidget);

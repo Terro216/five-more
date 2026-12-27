@@ -62,7 +62,7 @@ void main() {
     await tester.tap(find.text('Счёт'));
     await tester.pumpAndSettle();
     expect(find.byType(ChallengeScreen), findsOneWidget);
-    expect(find.text('Пробный подъём'), findsOneWidget);
+    expect(find.byKey(const ValueKey('practice-difficulty')), findsOneWidget);
     expect(gateway.scheduleCalls, isEmpty);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());

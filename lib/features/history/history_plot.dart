@@ -11,6 +11,27 @@ import '../../models/morning_stats.dart';
 String chartDecimal(num value) =>
     value > 0 && value < 0.05 ? '< ${appDecimal(0.1)}' : appDecimal(value);
 
+/// Keep the plot geometry in its original units. Convert only for display.
+enum PlotDuration {
+  hours(60),
+  minutes(1);
+
+  const PlotDuration(this.minutesPerUnit);
+  final int minutesPerUnit;
+
+  String valueLabel(double value) {
+    // Match the diary even when the end of a sleep includes seconds.
+    final elapsed = (value * minutesPerUnit * Duration.millisecondsPerMinute)
+        .round();
+    return appDuration((elapsed / Duration.millisecondsPerMinute).ceil());
+  }
+
+  String tickLabel(double value) {
+    final minutes = (value * minutesPerUnit).round();
+    return '${minutes ~/ 60}:${(minutes % 60).toString().padLeft(2, '0')}';
+  }
+}
+
 typedef ChartPoint = ({DateTime day, String label, double value});
 
 /// Keep whole dates apart and spread episodes on the same day inside its slot.
@@ -48,6 +69,7 @@ class DataPlot extends StatefulWidget {
     this.ceiling,
     this.floor = 0,
     this.target,
+    this.duration,
     this.connect = true,
   });
   final List<ChartPoint> points;
@@ -58,6 +80,7 @@ class DataPlot extends StatefulWidget {
   final double? ceiling;
   final double floor;
   final double? target;
+  final PlotDuration? duration;
   final bool connect;
   @override
   State<DataPlot> createState() => _DataPlotState();
@@ -70,7 +93,8 @@ class _DataPlotState extends State<DataPlot> {
   void didUpdateWidget(DataPlot oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!listEquals(oldWidget.points, widget.points) ||
-        oldWidget.unit != widget.unit) {
+        oldWidget.unit != widget.unit ||
+        oldWidget.duration != widget.duration) {
       _selected = null;
     }
   }
@@ -85,15 +109,21 @@ class _DataPlotState extends State<DataPlot> {
         : points.last;
     final index =
         _selected ?? (widget.bars ? points.indexOf(peak) : points.length - 1);
+    String formatted(double value) {
+      final duration = widget.duration;
+      if (duration != null) return duration.valueLabel(value);
+      final text = widget.bars || widget.floor == 1
+          ? value.toStringAsFixed(0)
+          : chartDecimal(value);
+      return '$text ${widget.unit}';
+    }
+
     String description(int i) {
       final point = points[i];
       if (widget.bars && point.value == 0) {
         return '${point.label} · ${context.strings.noSnoozeRecords}';
       }
-      final value = widget.bars || widget.floor == 1
-          ? point.value.toStringAsFixed(0)
-          : chartDecimal(point.value);
-      return '${point.label} · $value ${widget.unit}';
+      return '${point.label} · ${formatted(point.value)}';
     }
 
     return Column(
@@ -115,7 +145,11 @@ class _DataPlotState extends State<DataPlot> {
             return KeyEventResult.handled;
           },
           child: Text(
-            description(index),
+            widget.duration != null &&
+                    MediaQuery.textScalerOf(context).scale(320) >
+                        MediaQuery.sizeOf(context).width
+                ? '${points[index].label}\n${formatted(points[index].value)}'
+                : description(index),
             style: TextStyle(
               color: widget.color,
               decoration: _focused ? TextDecoration.underline : null,
@@ -124,7 +158,7 @@ class _DataPlotState extends State<DataPlot> {
         ),
         if (widget.target != null)
           Text(
-            context.strings.targetLine(appDecimal(widget.target!), widget.unit),
+            context.strings.targetLine(formatted(widget.target!)),
             style: TextStyle(color: context.palette.morning, fontSize: 12),
           ),
         const SizedBox(height: 8),
@@ -167,6 +201,7 @@ class _DataPlotState extends State<DataPlot> {
                   widget.floor,
                   index,
                   widget.target,
+                  widget.duration,
                   widget.connect,
                   context.palette,
                 ),
@@ -207,6 +242,7 @@ class _PlotPainter extends CustomPainter {
     this.floor,
     this.selected,
     this.target,
+    this.duration,
     this.connect,
     this.palette,
   );
@@ -217,6 +253,7 @@ class _PlotPainter extends CustomPainter {
   final double floor;
   final int selected;
   final double? target;
+  final PlotDuration? duration;
   final bool connect;
   final AppPalette palette;
   final List<double> locations;
@@ -239,9 +276,11 @@ class _PlotPainter extends CustomPainter {
       if (bars && tick != tick.roundToDouble()) continue;
       final text = TextPainter(
         text: TextSpan(
-          text: tick == tick.roundToDouble()
-              ? tick.toStringAsFixed(0)
-              : appDecimal(tick),
+          text:
+              duration?.tickLabel(tick) ??
+              (tick == tick.roundToDouble()
+                  ? tick.toStringAsFixed(0)
+                  : appDecimal(tick)),
           style: TextStyle(
             color: palette.muted,
             fontSize: 12,
@@ -318,6 +357,7 @@ class _PlotPainter extends CustomPainter {
       ceiling != old.ceiling ||
       floor != old.floor ||
       target != old.target ||
+      duration != old.duration ||
       connect != old.connect ||
       !listEquals(points, old.points);
 }

@@ -204,7 +204,8 @@ void main() {
       SleepSession.fromEvents(
         events.where((e) => e.eventId != 'again').toList(),
       ),
-      hasLength(2),
+      hasLength(1),
+      reason: 'Missing re-arm metadata must not split a close repeat.',
     );
   });
 }

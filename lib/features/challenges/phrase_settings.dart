@@ -203,26 +203,16 @@ class _DownloadControlState extends State<_DownloadControl> {
 
   void _updateTimer() {
     _timer?.cancel();
-    if (widget.library.pauses.isEmpty || widget.library.alarmRinging) return;
-    _timer = Timer(const Duration(seconds: 1), () => setState(_updateTimer));
+    final waits = widget.library.pauses.values;
+    if (waits.isEmpty || widget.library.alarmRinging) return;
+    final next = waits.map((p) => p.remaining).reduce((a, b) => a < b ? a : b);
+    _timer = Timer(next, () => setState(_updateTimer));
   }
 
   @override
   void dispose() {
     _timer?.cancel();
     super.dispose();
-  }
-
-  String _remaining(Duration duration) {
-    final seconds = (duration.inMilliseconds / 1000).ceil().clamp(
-      1,
-      0x7fffffff,
-    );
-    final hours = seconds ~/ 3600;
-    final minutes = hours > 0
-        ? '$hours:${(seconds ~/ 60 % 60).toString().padLeft(2, '0')}'
-        : '${seconds ~/ 60}';
-    return '$minutes:${(seconds % 60).toString().padLeft(2, '0')}';
   }
 
   @override
@@ -240,17 +230,9 @@ class _DownloadControlState extends State<_DownloadControl> {
                 : context.strings.downloadMore,
           ),
         ),
-        for (final pause in library.pauses.entries)
+        for (final source in library.pauses.keys)
           Text(
-            pause.value.throttled
-                ? context.strings.quoteSourceLimited(
-                    pause.key.label,
-                    _remaining(pause.value.remaining),
-                  )
-                : context.strings.quoteSourcePause(
-                    pause.key.label,
-                    _remaining(pause.value.remaining),
-                  ),
+            context.strings.quoteSourceLimited(source.label),
             style: TextStyle(color: context.palette.muted),
           ),
       ],

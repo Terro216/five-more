@@ -217,6 +217,22 @@ void main() {
           await controller.poll();
           await tester.pumpAndSettle();
           _expectControlsVisible(tester, scenario.size, scenario.insets);
+          final labels = tester
+              .widgetList<Text>(
+                find.descendant(
+                  of: find.byKey(const ValueKey('moving-snooze-area')),
+                  matching: find.byType(Text),
+                ),
+              )
+              .map((w) => w.data!)
+              .where((t) => t.length == 3)
+              .toList();
+          expect(labels, hasLength(6));
+          expect(labels.toSet(), hasLength(6));
+          expect(labels, contains('ЕЩЁ'));
+          for (final text in labels) {
+            expect(text.split(''), unorderedEquals('ЕЩЁ'.split('')));
+          }
           final rect = tester.getRect(find.byKey(_snooze));
           if (previous != null) {
             expect(rect, isNot(previous));

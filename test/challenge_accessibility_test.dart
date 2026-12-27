@@ -73,6 +73,61 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('background time does not consume or refill a memory preview', (
+    tester,
+  ) async {
+    await showChallenge(tester, difficulty: ChallengeDifficulty.extreme);
+    await tester.pump(const Duration(milliseconds: 1250));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump(const Duration(seconds: 30));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 749));
+    expect(find.text('Запомни рисунок'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(find.text('Повтори рисунок'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final practice in [true, false]) {
+    testWidgets(
+      'memory waits behind the ${practice ? 'difficulty menu' : 'emergency dialog'}',
+      (tester) async {
+        await showChallenge(
+          tester,
+          difficulty: ChallengeDifficulty.extreme,
+          onEmergencyExit: practice
+              ? null
+              : () => fail('The dialog was cancelled'),
+        );
+        final circles = find.descendant(
+          of: find.byKey(const ValueKey('complete-memory-preview')),
+          matching: find.byIcon(Icons.circle),
+        );
+        expect(circles, findsNWidgets(11));
+        await tester.tap(
+          practice
+              ? find.byKey(const ValueKey('practice-difficulty'))
+              : find.text('Проблема с заданием'),
+        );
+        await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 5));
+        expect(circles, findsNothing);
+        if (practice) {
+          await tester.tapAt(const Offset(380, 820));
+        } else {
+          await tester.tap(find.text('Вернуться к заданию'));
+        }
+        await tester.pumpAndSettle();
+        expect(circles, findsNWidgets(11));
+        expect(find.text('Запомни рисунок'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 2));
+        expect(find.text('Повтори рисунок'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
   testWidgets('accessible memory previews wait for the manual action', (
     tester,
   ) async {
@@ -149,7 +204,7 @@ void main() {
         }
         await tester.pump(
           Duration(
-            milliseconds: difficulty == ChallengeDifficulty.hard ? 2999 : 2499,
+            milliseconds: difficulty == ChallengeDifficulty.hard ? 2999 : 1999,
           ),
         );
         expect(preview, findsOneWidget);
@@ -198,7 +253,7 @@ void main() {
           final preview = tester.getRect(
             find.byKey(const ValueKey('complete-memory-preview')),
           );
-          await tester.pump(const Duration(milliseconds: 2500));
+          await tester.pump(const Duration(milliseconds: 2000));
           expect(
             tester.getRect(find.byKey(const ValueKey('memory-board'))),
             preview,
@@ -217,6 +272,42 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'empty and unfinished signed math input keep the current question',
+    (tester) async {
+      await showChallenge(
+        tester,
+        kind: ChallengeKind.math,
+        difficulty: ChallengeDifficulty.extreme,
+        onEmergencyExit: () {},
+      );
+      final expression = find.byWidgetPredicate(
+        (w) => w is Text && RegExp(r'^\(\d+ × ').hasMatch(w.data ?? ''),
+      );
+      final input = find.byKey(const ValueKey('math-answer-input'));
+      await tester.enterText(
+        input,
+        '${evaluateMath(tester.widget<Text>(expression).data!)}',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump(const Duration(milliseconds: 550));
+      final second = tester.widget<Text>(expression).data;
+      for (final value in ['', '-']) {
+        await tester.enterText(input, value);
+        await tester.pump();
+        expect(
+          tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+          isNull,
+        );
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pump();
+        expect(find.text('2 / 5'), findsOneWidget);
+        expect(tester.widget<Text>(expression).data, second);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   for (final difficulty in ChallengeDifficulty.values) {
     testWidgets(

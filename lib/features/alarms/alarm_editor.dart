@@ -12,15 +12,22 @@ import '../../models/alarm.dart';
 import '../../models/background_frame.dart';
 import '../../services/native_extras.dart';
 import '../../widgets/alarm_background.dart';
+import '../../widgets/choice_field.dart';
 import '../../widgets/exact_slider.dart';
 import '../../widgets/time_composer.dart';
 import '../challenges/challenge_models.dart';
-import '../challenges/challenge_screen.dart';
 import '../challenges/phrase_settings.dart';
 import '../challenges/nfc_task.dart';
 import '../challenges/physical_tasks.dart';
 import 'alarm_schedule_notice.dart';
 import 'background_editor.dart';
+
+// Two thirds of the track for the first hour, with precise text entry throughout.
+final snoozeBudgetSteps = List<int>.unmodifiable([
+  for (var m = 0; m <= 60; m++) m,
+  for (var m = 65; m <= 120; m += 5) m,
+  for (var m = 130; m <= 300; m += 10) m,
+]);
 
 class AlarmEditor extends StatefulWidget {
   const AlarmEditor({
@@ -47,7 +54,6 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
   late Alarm _draft;
   late final TextEditingController _title;
   bool _saving = false;
-  int _practiceSnoozes = 0;
   String? _error;
   final _invalidNumbers = <String>{};
   void _numberValidity(String key, bool valid) => setState(() {
@@ -58,6 +64,26 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
   Timer? _clock;
   bool _soundBusy = false;
   bool _timeValid = true;
+
+  // Keep the chosen step in the draft while the budget passes through small
+  // intermediate values (typing 1 → 12 → 120 or dragging across the track).
+  int get _snoozeLimit => _draft.snoozeBudget.clamp(1, 30);
+  int get _snoozeStep => _draft.snoozeBudget == 0
+      ? _draft.snoozeMinutes
+      : _draft.snoozeMinutes.clamp(1, _snoozeLimit);
+
+  String _snoozeSummary() {
+    final budget = _draft.snoozeBudget;
+    final step = _snoozeStep;
+    final count = budget ~/ step;
+    final remaining = budget % step;
+    if (remaining > 0) {
+      return context.strings.snoozeBudgetRemainder(count, step, remaining);
+    }
+    return count == 1
+        ? context.strings.snoozeBudgetOnly(step)
+        : context.strings.snoozeBudgetFull(count, step);
+  }
 
   @override
   void initState() {
@@ -111,7 +137,7 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused && _dirty) {
+    if (state == AppLifecycleState.paused && _dirty && (_nap || _timeValid)) {
       unawaited(
         SharedPreferences.getInstance()
             .then(
@@ -218,8 +244,12 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
     final result = await widget.controller.saveAlarm(
       _draft.copyWith(
         title: _title.text == _draft.title ? _draft.title : _title.text.trim(),
-        enabled: enable || widget.alarm?.enabled == true,
+        enabled: enable,
+        snoozeMinutes: _snoozeStep,
+        snoozeBudgetMinutes: _draft.snoozeBudget,
       ),
+      original: widget.alarm,
+      preserveEnabled: !enable,
     );
     if (!mounted) return;
     if (result.ok) {
@@ -240,23 +270,6 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
         _error = result.error;
       });
     }
-  }
-
-  void _practice() {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (context) => ChallengeScreen(
-          kind: _draft.challengeKind,
-          order: _draft.mixOrder,
-          qrValue: _draft.qrValue,
-          nfcDigest: _draft.nfcDigest,
-          difficulty: _draft.difficultyForSnoozes(_practiceSnoozes),
-          practice: true,
-          onComplete: () => Navigator.of(context).pop(),
-          onEmergencyExit: () => Navigator.of(context).pop(),
-        ),
-      ),
-    );
   }
 
   Future<void> _frameBackground({String? name}) async {
@@ -387,6 +400,8 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                             ),
                           ),
                         )
+                      : !_timeValid
+                      ? context.strings.finishEnteringTheTime
                       : context.strings.ringsIn(
                           remainingLabel(
                             _draft.nextOccurrence(widget.controller.now),
@@ -556,8 +571,8 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                             onTap: _saving
                                 ? null
                                 : () => setState(
-                                    () => _updateDraft(
-                                      _draft.copyWith(challengeKind: kind),
+                                    () => _draft = _draft.copyWith(
+                                      challengeKind: kind,
                                     ),
                                   ),
                             child: ListTile(
@@ -585,8 +600,8 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                               onTap: _saving
                                   ? null
                                   : () => setState(
-                                      () => _updateDraft(
-                                        _draft.copyWith(challengeKind: kind),
+                                      () => _draft = _draft.copyWith(
+                                        challengeKind: kind,
                                       ),
                                     ),
                             ),
@@ -614,8 +629,8 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                                 onSelected: _saving
                                     ? null
                                     : (_) => setState(
-                                        () => _updateDraft(
-                                          _draft.copyWith(difficulty: level),
+                                        () => _draft = _draft.copyWith(
+                                          difficulty: level,
                                         ),
                                       ),
                               ),
@@ -643,52 +658,12 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                         onChanged: _saving || _draft.snoozeBudget == 0
                             ? null
                             : (value) => setState(
-                                () => _updateDraft(
-                                  _draft.copyWith(escalateOnSnooze: value),
+                                () => _draft = _draft.copyWith(
+                                  escalateOnSnooze: value,
                                 ),
                               ),
                       ),
-                      if (_draft.escalateOnSnooze &&
-                          _draft.snoozeBudget > 0) ...[
-                        if (_practiceStages.length > 1) ...[
-                          const SizedBox(height: 18),
-                          DropdownButtonFormField<int>(
-                            key: ValueKey('practice-stage-$_practiceSnoozes'),
-                            initialValue: _practiceSnoozes,
-                            isExpanded: true,
-                            decoration: InputDecoration(
-                              labelText: context.strings.chooseARingToTry,
-                            ),
-                            items: _practiceStages
-                                .map(
-                                  (used) => DropdownMenuItem(
-                                    value: used,
-                                    child: Text(
-                                      '${_stageLabel(used)} · ${_draft.difficultyForSnoozes(used).label}',
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                )
-                                .toList(),
-                            onChanged: _saving
-                                ? null
-                                : (value) => setState(
-                                    () => _practiceSnoozes = value ?? 0,
-                                  ),
-                          ),
-                        ],
-                      ],
                     ],
-                    const SizedBox(height: 10),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        key: const ValueKey('practice-alarm'),
-                        onPressed: _saving ? null : _practice,
-                        icon: const Icon(Icons.play_arrow_rounded),
-                        label: Text(context.strings.tryChallenge),
-                      ),
-                    ),
                   ],
                 ),
               Column(
@@ -703,46 +678,41 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                     value: _draft.snoozeBudget,
                     min: 0,
                     max: 300,
+                    steps: snoozeBudgetSteps,
                     enabled: !_saving,
                     onValidityChanged: (v) => _numberValidity('budget', v),
                     onChanged: (v) => setState(() {
-                      if (v == 0 || v < _draft.snoozeMinutes) {
+                      if (v == 0 || v.clamp(1, 30) != _snoozeLimit) {
                         _invalidNumbers.remove('snooze');
                       }
-                      _updateDraft(
-                        _draft.copyWith(
-                          snoozeBudgetMinutes: v,
-                          snoozeMinutes: v == 0
-                              ? _draft.snoozeMinutes
-                              : _draft.snoozeMinutes.clamp(1, v.clamp(1, 30)),
-                        ),
-                      );
+                      _draft = _draft.copyWith(snoozeBudgetMinutes: v);
                     }),
                   ),
-                  if (_draft.snoozeBudget > 0)
+                  if (_draft.snoozeBudget > 0) ...[
                     ExactSlider(
                       label: context.strings.snoozeDuration,
                       unit: context.strings.min,
                       key: const ValueKey('snooze-minutes'),
-                      value: _draft.snoozeMinutes,
+                      value: _snoozeStep,
                       min: 1,
-                      max: 30,
-                      enabled: !_saving,
+                      max: _snoozeLimit,
+                      enabled: !_saving && _snoozeLimit > 1,
                       onValidityChanged: (v) => _numberValidity('snooze', v),
                       onChanged: (v) => setState(() {
-                        if (v > _draft.snoozeBudget) {
-                          _invalidNumbers.remove('budget');
-                        }
-                        _updateDraft(
-                          _draft.copyWith(
-                            snoozeMinutes: v,
-                            snoozeBudgetMinutes: v > _draft.snoozeBudget
-                                ? v
-                                : _draft.snoozeBudget,
-                          ),
+                        _draft = _draft.copyWith(
+                          snoozeMinutes: v,
+                          snoozeBudgetMinutes: _draft.snoozeBudget,
                         );
                       }),
                     ),
+                    if (!_invalidNumbers.contains('budget') &&
+                        !_invalidNumbers.contains('snooze'))
+                      Text(
+                        _snoozeSummary(),
+                        key: const ValueKey('snooze-summary'),
+                        style: TextStyle(color: context.palette.morning),
+                      ),
+                  ],
                   SwitchListTile.adaptive(
                     key: const ValueKey('move-snooze-button'),
                     contentPadding: EdgeInsets.zero,
@@ -841,7 +811,7 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                     : context.strings.yourPhotoStaysOnThisPhone,
                 style: TextStyle(fontSize: 12, color: context.palette.muted),
               ),
-              _Heading(context.strings.nameOptional),
+              _Heading(context.strings.alarmName),
               TextField(
                 key: const ValueKey('alarm-title'),
                 controller: _title,
@@ -857,8 +827,7 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
                 SwitchListTile.adaptive(
                   key: const ValueKey('delete-after-dismiss'),
                   contentPadding: EdgeInsets.zero,
-                  title: Text(context.strings.delete),
-                  subtitle: Text(context.strings.afterDismissal),
+                  title: Text(context.strings.deleteAfterDismissal),
                   value: _draft.deleteAfterDismiss,
                   onChanged: _saving
                       ? null
@@ -1057,36 +1026,23 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 16),
       ],
-      DropdownButtonFormField<String>(
+      ChoiceField<String>(
         key: ValueKey('sound-${_draft.sound}'),
-        initialValue: _draft.sound,
-        isExpanded: true,
-        items:
-            {
-                  ...alarmSounds,
-                  if (_draft.sound.startsWith('file:'))
-                    _draft.sound: _draft.displaySound,
-                }.entries
-                .map(
-                  (e) => DropdownMenuItem(
-                    value: e.key,
-                    child: Text(e.value, overflow: TextOverflow.ellipsis),
-                  ),
-                )
-                .toList(),
+        label: appStrings.alarmSound,
+        value: _draft.sound,
+        options: {
+          ...alarmSounds,
+          if (_draft.sound.startsWith('file:'))
+            _draft.sound: _draft.displaySound,
+        },
         onChanged: _saving
             ? null
-            : (v) {
-                if (v != null) {
-                  setState(
-                    () => _draft = _draft.copyWith(
-                      sound: v,
-                      soundLabel: alarmSounds[v] ?? _draft.soundLabel,
-                    ),
-                  );
-                }
-              },
-        decoration: InputDecoration(labelText: appStrings.alarmSound),
+            : (v) => setState(
+                () => _draft = _draft.copyWith(
+                  sound: v,
+                  soundLabel: alarmSounds[v] ?? _draft.soundLabel,
+                ),
+              ),
       ),
       Wrap(
         spacing: 8,
@@ -1143,29 +1099,6 @@ class _AlarmEditorState extends State<AlarmEditor> with WidgetsBindingObserver {
     }
     if (mounted) setState(() => _soundBusy = false);
   }
-
-  void _updateDraft(Alarm value) {
-    _draft = value;
-    if (!_practiceStages.contains(_practiceSnoozes)) _practiceSnoozes = 0;
-  }
-
-  List<int> get _practiceStages {
-    final stages = [0];
-    if (!_draft.escalateOnSnooze) return stages;
-    for (var used = 1; used <= _draft.snoozeBudget.clamp(0, 3); used++) {
-      if (_draft.difficultyForSnoozes(used) !=
-          _draft.difficultyForSnoozes(stages.last)) {
-        stages.add(used);
-      }
-    }
-    return stages;
-  }
-
-  String _stageLabel(int used) => used == 0
-      ? appStrings.firstRing
-      : used == 1
-      ? appStrings.after1Snooze
-      : appStrings.afterSnoozes(used);
 
   Widget _preset(String label, List<int> days) => ChoiceChip(
     label: Text(label),

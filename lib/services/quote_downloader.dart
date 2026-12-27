@@ -288,7 +288,7 @@ class QuoteDownloader {
       url,
       abortTrigger: abort.future,
     )..followRedirects = false;
-    const agent = 'FiveMore/0.11.0 (https://github.com/Terro216/five-more)';
+    const agent = 'FiveMore/0.12.0 (https://github.com/Terro216/five-more)';
     if (url.host == QuoteSource.wikiquote.host ||
         url.host == QuoteSource.englishWikiquote.host) {
       request.headers[browser ? 'Api-User-Agent' : 'User-Agent'] = agent;

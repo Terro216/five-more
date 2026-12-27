@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 
@@ -672,13 +673,16 @@ class _RingingScreenState extends State<RingingScreen> {
       );
     }
     final target = snoozeTileFor(ringing.occurrenceId, ringing.snoozesUsed);
+    // Same letters and visual weight in every tile. Keep a stable board
+    // through clock ticks, rebuilds and a failed native snooze.
     final labels = [
-      appStrings.dawn,
-      appStrings.rise,
-      appStrings.rest,
-      appStrings.noon,
-      appStrings.five,
-    ];
+      appStrings.snoozeDecoy1,
+      appStrings.snoozeDecoy2,
+      appStrings.snoozeDecoy3,
+      appStrings.snoozeDecoy4,
+      appStrings.snoozeDecoy5,
+    ]..shuffle(Random(Object.hash(ringing.occurrenceId, ringing.snoozesUsed)));
+    labels.insert(target, appStrings.more);
     return Column(
       key: const ValueKey('moving-snooze-area'),
       children: [
@@ -721,17 +725,17 @@ class _RingingScreenState extends State<RingingScreen> {
                       vertical: 12,
                     ),
                   ),
-                  child: Text(
-                    correct
-                        ? context.strings.more
-                        : labels[index < target ? index : index - 1],
-                    maxLines: 1,
-                    softWrap: false,
-                    semanticsLabel: correct
-                        ? context.strings.movingSnoozeHint(
-                            ringing.defaultSnoozeMinutes,
-                          )
-                        : labels[index < target ? index : index - 1],
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      labels[index],
+                      maxLines: 1,
+                      semanticsLabel: correct
+                          ? context.strings.movingSnoozeHint(
+                              ringing.defaultSnoozeMinutes,
+                            )
+                          : labels[index],
+                    ),
                   ),
                 ),
               );

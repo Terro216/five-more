@@ -7,7 +7,6 @@ import '../../app/alarm_controller.dart';
 import '../../app/theme.dart';
 import '../../l10n/strings.dart';
 import '../../models/alarm.dart';
-import '../../models/sleep_session.dart';
 import '../settings/settings_screen.dart';
 import '../../services/native_extras.dart';
 import '../../services/sleep_journal.dart';
@@ -100,12 +99,13 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
   }
 
   Future<void> _editTime(Alarm alarm) async {
-    TimeOfDay? settingsTime;
-    final time = await editClock(
+    TimeOfDay? settingsTime, draft;
+    final confirmed = await editClock(
       context,
       TimeOfDay(hour: alarm.hour, minute: alarm.minute),
       now: () => controller.now,
       onSettings: (time) => settingsTime = time,
+      onDraftChanged: (time) => draft = time,
       nextAt: (time) => alarm
           .copyWith(hour: time.hour, minute: time.minute, clearOneShotAt: true)
           .nextOccurrence(controller.now),
@@ -115,14 +115,22 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
       await _edit(alarm, settingsTime);
       return;
     }
+    final time = confirmed ?? draft;
     if (time == null) return;
+    if (confirmed == null &&
+        time.hour == alarm.hour &&
+        time.minute == alarm.minute) {
+      return;
+    }
     final result = await controller.saveAlarm(
       alarm.copyWith(
-        enabled: true,
+        enabled: confirmed != null,
         hour: time.hour,
         minute: time.minute,
         clearOneShotAt: true,
       ),
+      original: alarm,
+      preserveEnabled: confirmed == null,
     );
     if (!mounted) return;
     if (result.ok) {
@@ -144,13 +152,7 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
   );
 
   Widget _morningReview() {
-    final session = SleepSession.fromEvents(
-      controller.sleepEvents,
-      separateOccurrences: _journal.entries
-          .where((e) => e.separate)
-          .map((e) => e.occurrenceId)
-          .toSet(),
-    ).lastOrNull;
+    final session = _journal.sessionsFor(controller.sleepEvents).lastOrNull;
     final event = session?.lastEvent;
     if (!_journal.ready ||
         controller.snoozedAlarms.any(
@@ -160,7 +162,8 @@ class _AlarmHomeState extends State<AlarmHome> with WidgetsBindingObserver {
     }
     if (session == null ||
         event == null ||
-        session.occurrences.any(_journal.reported) ||
+        _journal.reviewFor(session) != null ||
+        session.occurrences.any(_journal.skipped.contains) ||
         controller.now.difference(event.at) > const Duration(hours: 18)) {
       final today = controller.now;
       final reviewed =

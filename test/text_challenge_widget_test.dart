@@ -91,7 +91,76 @@ Future<void> _typeAndSubmit(WidgetTester tester, String value) async {
 }
 
 void main() {
+  testWidgets(
+    'switching practice captcha to extreme clears input and uses both cases',
+    (tester) async {
+      await _mount(
+        tester,
+        kind: ChallengeKind.captcha,
+        width: 320,
+        textScale: 1.5,
+      );
+      await tester.enterText(_answer, 'TEST');
+      await tester.tap(find.byKey(const ValueKey('practice-difficulty')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(ChallengeDifficulty.extreme.label));
+      await tester.pumpAndSettle();
+      final code = _shownAnswer(tester, ChallengeKind.captcha);
+      expect(code, hasLength(10));
+      expect(code, isNot(code.toUpperCase()));
+      expect(tester.widget<TextField>(_answer).controller!.text, isEmpty);
+      expect(
+        tester.widget<TextField>(_answer).textCapitalization,
+        TextCapitalization.none,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('captcha-glyphs')),
+          matching: find.byType(Row),
+        ),
+        findsNWidgets(2),
+      );
+      await _typeAndSubmit(tester, code.toUpperCase());
+      expect(find.text('1 / 4'), findsOneWidget);
+      await _typeAndSubmit(tester, _shownAnswer(tester, ChallengeKind.captcha));
+      await tester.pump(const Duration(milliseconds: 550));
+      expect(find.text('2 / 4'), findsOneWidget);
+      for (var i = 0; i < 3; i++) {
+        await _typeAndSubmit(
+          tester,
+          _shownAnswer(tester, ChallengeKind.captcha),
+        );
+        await tester.pump(const Duration(milliseconds: 550));
+      }
+      expect(find.byKey(const ValueKey('practice-result')), findsOneWidget);
+      expect(find.byKey(const ValueKey('practice-harder')), findsNothing);
+      expect(find.text('Ошибок · 1'), findsOneWidget);
+      final retry = find.text('Попробовать ещё раз');
+      await tester.ensureVisible(retry);
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(find.text('1 / 4'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   for (final kind in [ChallengeKind.mirror, ChallengeKind.captcha]) {
+    testWidgets('${kind.name} ignores empty submissions on a later stage', (
+      tester,
+    ) async {
+      await _mount(tester, kind: kind, onEmergencyExit: () {});
+      await _typeAndSubmit(tester, _shownAnswer(tester, kind));
+      await tester.pump(const Duration(milliseconds: 550));
+      expect(find.text('2 / 2'), findsOneWidget);
+      final second = _shownAnswer(tester, kind);
+      await _typeAndSubmit(tester, '   ');
+      expect(tester.widget<FilledButton>(_submit).onPressed, isNull);
+      expect(find.text('2 / 2'), findsOneWidget);
+      expect(_shownAnswer(tester, kind), second);
+      expect(find.text('Неверный ответ'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets(
       '${kind.name} accepts visible submit taps above the keyboard at 2x text',
       (tester) async {
@@ -177,8 +246,12 @@ void main() {
           );
           await tester.pump(const Duration(milliseconds: 500));
         }
-        expect(completions, 1);
-        expect(tester.widget<FilledButton>(_submit).onPressed, isNull);
+        expect(completions, 0);
+        expect(_submit, findsNothing);
+        expect(find.text('Ошибок · 2'), findsOneWidget);
+        final done = find.byKey(const ValueKey('practice-done'));
+        await tester.ensureVisible(done);
+        await tester.tap(done);
         await tester.pump(const Duration(seconds: 1));
         expect(completions, 1);
         expect(tester.takeException(), isNull);

@@ -120,7 +120,11 @@ void main() {
       for (var i = 0; i < rounds; i++) {
         if (i > 0) {
           await tester.enterText(field, evaluateMath(problem()).toString());
+          // The answer button stays disabled until the input is valid.
+          await tester.pump();
         }
+        final submit = find.widgetWithText(FilledButton, appStrings.check);
+        expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
         await tester.ensureVisible(find.text(appStrings.check));
         await tester.tap(find.text(appStrings.check));
         await tester.pump();

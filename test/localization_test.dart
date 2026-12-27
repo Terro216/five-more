@@ -167,8 +167,11 @@ void main() {
     await library.load();
     for (final difficulty in ChallengeDifficulty.values) {
       final question = library.next(Random(2), difficulty);
-      expect(question.text, matches(RegExp(r'^[a-zA-Z ]+$')));
-      expect(question.accepts(question.text.toUpperCase()), isTrue);
+      expect(question.text, matches(RegExp(r'^[a-zA-Z ,.?!]+$')));
+      expect(
+        question.accepts(question.text.toUpperCase()),
+        difficulty != ChallengeDifficulty.extreme,
+      );
     }
     await library.setEnabled(true);
     const quote = 'Today is a good day to begin';

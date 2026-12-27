@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
@@ -243,18 +244,56 @@ class AlarmController extends ChangeNotifier {
     }
   }
 
-  Future<AlarmResult> saveAlarm(Alarm alarm, {bool allowPreviewDraft = true}) =>
-      _forAlarm(
-        alarm.id,
-        () => _saveAlarm(alarm, allowPreviewDraft: allowPreviewDraft),
-      );
+  Future<AlarmResult> saveAlarm(
+    Alarm alarm, {
+    bool allowPreviewDraft = true,
+    Alarm? original,
+    bool preserveEnabled = false,
+  }) => _forAlarm(
+    alarm.id,
+    () => _saveAlarm(
+      alarm,
+      allowPreviewDraft: allowPreviewDraft,
+      original: original,
+      preserveEnabled: preserveEnabled,
+    ),
+  );
+
+  // A repeat may advance while the editor is open. Compare all other fields,
+  // including enabled and the configuration ID (empty on legacy alarms).
+  String _editorVersion(Alarm alarm) =>
+      jsonEncode(alarm.toJson()..remove('nextAt'));
 
   Future<AlarmResult> _saveAlarm(
     Alarm alarm, {
     bool allowPreviewDraft = true,
     bool? enabledOverride,
+    Alarm? original,
+    bool preserveEnabled = false,
   }) => _mutate(() async {
     if (device.unavailable) return AlarmResult(ok: false, error: device.error);
+    // Check inside the mutation queue, after any preceding dismissal or
+    // refresh. An old editor must never recreate a deleted one-shot alarm.
+    if (original != null) {
+      final current = alarmById(alarm.id);
+      if (current == null) {
+        return AlarmResult(
+          ok: false,
+          error: appStrings.thisAlarmHasAlreadyBeenDeleted,
+        );
+      }
+      if (_editorVersion(current) != _editorVersion(original)) {
+        return AlarmResult(
+          ok: false,
+          error: appStrings.alarmChangedWhileEditing,
+        );
+      }
+      if (preserveEnabled) {
+        final issue = scheduleError(current);
+        if (issue != null) return AlarmResult(ok: false, error: issue);
+        alarm = alarm.copyWith(enabled: current.enabled);
+      }
+    }
     final savedAt = now;
     if (enabledOverride != null) {
       final current = alarmById(alarm.id);

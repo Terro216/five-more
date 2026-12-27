@@ -7,6 +7,7 @@ import '../../app/theme.dart';
 import '../../l10n/strings.dart';
 import '../../models/device_alarm_check.dart';
 import '../../services/alarm_gateway.dart';
+import '../../widgets/choice_field.dart';
 import '../../widgets/exact_slider.dart';
 import '../challenges/challenge_models.dart';
 import '../challenges/challenge_screen.dart';
@@ -404,28 +405,17 @@ class _DeviceCheckScreenState extends State<DeviceCheckScreen> {
                         label: Text(context.strings.createAlarm),
                       ),
                     ] else ...[
-                      DropdownButtonFormField<String>(
-                        initialValue: selected.id,
-                        isExpanded: true,
-                        decoration: InputDecoration(
-                          labelText: context.strings.alarmToTest,
-                        ),
-                        items: alarms
-                            .map(
-                              (alarm) => DropdownMenuItem(
-                                value: alarm.id,
-                                child: Text(
-                                  [
-                                    alarm.timeLabel,
-                                    if (alarm.displayTitle.isNotEmpty)
-                                      alarm.displayTitle,
-                                  ].join(' · '),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            )
-                            .toList(),
+                      ChoiceField<String>(
+                        label: context.strings.alarmToTest,
+                        value: selected.id,
+                        options: {
+                          for (final alarm in alarms)
+                            alarm.id: [
+                              alarm.timeLabel,
+                              if (alarm.displayTitle.isNotEmpty)
+                                alarm.displayTitle,
+                            ].join(' · '),
+                        },
                         onChanged: blocked
                             ? null
                             : (value) => setState(() => _sourceAlarmId = value),

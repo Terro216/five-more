@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:clock/clock.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -35,6 +36,8 @@ class ChallengeScreen extends StatefulWidget {
 
   final ChallengeKind kind;
   final ChallengeDifficulty difficulty;
+
+  /// Called after the last stage of a ring, or on Done in practice results.
   final VoidCallback onComplete;
   final VoidCallback? onEmergencyExit;
   final bool practice;
@@ -63,7 +66,8 @@ class ChallengeScreen extends StatefulWidget {
   State<ChallengeScreen> createState() => _ChallengeScreenState();
 }
 
-class _ChallengeScreenState extends State<ChallengeScreen> {
+class _ChallengeScreenState extends State<ChallengeScreen>
+    with WidgetsBindingObserver {
   Color get _background => context.palette.ink;
   Color get _surface => context.palette.panel;
   Color get _accent => context.palette.morning;
@@ -144,6 +148,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   bool _reviewFlag = false;
   StroopQuestion? _stroop;
   final _stroopPrompt = GlobalKey();
+  int _wording = -1;
   late final _stroopRounds = extremeStroopRounds(_random);
   SequenceBoard? _sequence;
   MirrorTextQuestion? _mirror;
@@ -153,7 +158,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   int _sequenceCompleted = 0;
   int _roundSerial = 0;
   String? _practiceQr;
-  bool get _hard => widget.difficulty.index >= 2;
+  bool get _hard => _session.difficulty.index >= 2;
   final _selected = <int>{};
   bool _showPattern = false;
   bool _memoryMistake = false;
@@ -168,10 +173,20 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   Timer? _previewTimer;
   Timer? _nextTimer;
   int _previewGeneration = 0;
+  final _previewTime = clock.stopwatch();
+  final _practiceTime = clock.stopwatch();
+  bool _onStage = false;
+  bool _foreground = true;
+  bool _leaving = false;
+  bool get _visible => _onStage && _foreground;
+  bool get _training => widget.practice && widget.progressIdentity == null;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
     _session = ChallengeSession(
       kind: widget.kind,
       difficulty: widget.difficulty,
@@ -197,13 +212,39 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
           !_transitioning &&
           !_session.isComplete) {
         _typedAnswer.clear();
-        _mirror = PhraseLibrary.instance.next(_random, widget.difficulty);
+        _mirror = PhraseLibrary.instance.next(_random, _session.difficulty);
       }
     }
     _language = language;
     final accessibleNavigation = MediaQuery.accessibleNavigationOf(context);
-    if (_accessibleNavigation == accessibleNavigation) return;
+    // Both pop-up menus and the emergency dialog cover the current route.
+    // A real ring also covers the entire practice Navigator via TickerMode.
+    final onStage =
+        (ModalRoute.isCurrentOf(context) ?? true) &&
+        TickerMode.valuesOf(context).enabled;
+    if (_accessibleNavigation == accessibleNavigation && _onStage == onStage) {
+      return;
+    }
+    if (_accessibleNavigation != accessibleNavigation) _previewTime.reset();
     _accessibleNavigation = accessibleNavigation;
+    _onStage = onStage;
+    _updateClocks();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final foreground = state == AppLifecycleState.resumed;
+    if (foreground == _foreground) return;
+    setState(() => _foreground = foreground);
+    _updateClocks();
+  }
+
+  void _updateClocks() {
+    if (_training && _visible && !_transitioning && !_finished) {
+      _practiceTime.start();
+    } else {
+      _practiceTime.stop();
+    }
     if (_activeKind == ChallengeKind.memory && _showPattern) {
       _schedulePreviewEnd();
     }
@@ -211,6 +252,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _previewTimer?.cancel();
     _nextTimer?.cancel();
     _typedAnswer.dispose();
@@ -221,8 +263,10 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   void _prepareRound() {
     _roundSerial++;
     _previewTimer?.cancel();
+    _showPattern = false;
     if (!_feedbackCorrect) _feedback = null;
     _transitioning = false;
+    if (_training && _visible) _practiceTime.start();
     _selected.clear();
     _memoryMistake = false;
     _reviewFlag = false;
@@ -233,23 +277,26 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       case ChallengeKind.math:
         _math = generateMathQuestion(
           _random,
-          widget.difficulty,
+          _session.difficulty,
           round: _session.completedSteps,
         );
       case ChallengeKind.memory:
-        _memory = generateMemoryPattern(_random, widget.difficulty);
+        _memory = generateMemoryPattern(_random, _session.difficulty);
         _startPreview();
       case ChallengeKind.stroop:
+        _wording = _wording < 0
+            ? _random.nextInt(5)
+            : (_wording + 1 + _random.nextInt(4)) % 5;
         _stroop = generateStroopQuestion(
           _random,
-          widget.difficulty,
+          _session.difficulty,
           extremeButtons:
               widget.kind == ChallengeKind.stroop &&
-                  widget.difficulty == ChallengeDifficulty.extreme
+                  _session.difficulty == ChallengeDifficulty.extreme
               ? _stroopRounds[_session.completedSteps % _stroopRounds.length]
               : null,
         );
-        if (_hard && _roundSerial > 1) {
+        if (_roundSerial > 1) {
           // On a single-column layout the last few buttons are a screen
           // away from the rule. Reveal it only when the next question opens.
           final round = _roundSerial;
@@ -258,7 +305,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
             if (!mounted || prompt == null || round != _roundSerial) return;
             Scrollable.ensureVisible(
               prompt,
-              alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+              alignment: 0,
               duration: MediaQuery.disableAnimationsOf(context)
                   ? Duration.zero
                   : const Duration(milliseconds: 180),
@@ -273,7 +320,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
             .length;
         _sequence = generateSequenceBoard(
           _random,
-          widget.difficulty,
+          _session.difficulty,
           round: round,
         );
       case ChallengeKind.flags:
@@ -281,13 +328,13 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       case ChallengeKind.mirror:
         _mirror = PhraseLibrary.instance.next(
           _random,
-          widget.difficulty,
+          _session.difficulty,
           previous: _mirror?.text,
         );
       case ChallengeKind.captcha:
         _captcha = generateCaptchaQuestion(
           _random,
-          widget.difficulty,
+          _session.difficulty,
           previous: _captcha?.code,
         );
       case ChallengeKind.nfc:
@@ -307,28 +354,37 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   void _startPreview() {
     _showPattern = true;
     _selected.clear();
+    _previewTime.reset();
     _schedulePreviewEnd();
   }
 
   void _schedulePreviewEnd() {
     _previewTimer?.cancel();
     _previewTimer = null;
+    _previewTime.stop();
     final generation = ++_previewGeneration;
     final round = _roundSerial;
-    if (_accessibleNavigation) return;
+    if (_accessibleNavigation || !_visible) return;
     // Begin only after the complete preview has reached its first frame.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted ||
+          !_visible ||
           !_showPattern ||
           _accessibleNavigation ||
           generation != _previewGeneration ||
           round != _roundSerial) {
         return;
       }
-      _previewTimer = Timer(_memory!.previewDuration, () {
-        if (mounted) setState(() => _showPattern = false);
-      });
+      final remaining = _memory!.previewDuration - _previewTime.elapsed;
+      _previewTime.start();
+      _previewTimer = Timer(remaining, _endPreview);
     });
+  }
+
+  void _endPreview() {
+    _previewTimer?.cancel();
+    _previewTime.stop();
+    if (mounted) setState(() => _showPattern = false);
   }
 
   Future<void> _answer(bool correct) async {
@@ -365,6 +421,8 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       return;
     }
     final complete = _session.submitCorrect();
+    // The automatic transition and result screen aren't solving time.
+    _practiceTime.stop();
     setState(() {
       _transitioning = true;
       _feedbackCorrect = true;
@@ -393,8 +451,12 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
 
   void _deliverCompletion() {
     if (!_completionReady || _finished || _emergencyDialogOpen) return;
-    _finished = true;
     _typedFocus.unfocus();
+    if (_training) {
+      setState(() => _finished = true);
+      return;
+    }
+    _finished = true;
     widget.onComplete();
   }
 
@@ -440,6 +502,83 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     }
   }
 
+  bool get _canChangeDifficulty =>
+      _training &&
+      _session.rounds.any(
+        (kind) => kind != ChallengeKind.qr && kind != ChallengeKind.nfc,
+      );
+
+  void _switchDifficulty(ChallengeDifficulty level) {
+    if (!_canChangeDifficulty ||
+        _finished ||
+        _transitioning ||
+        level == _session.difficulty) {
+      return;
+    }
+    // In a mixed practice keep the task being compared at the front.
+    final rounds = _session.rounds;
+    final start = rounds.indexOf(_activeKind);
+    _restartPractice(
+      level,
+      order: widget.kind == ChallengeKind.mixed
+          ? [...rounds.skip(start), ...rounds.take(start)]
+          : widget.order,
+    );
+  }
+
+  void _restartPractice(
+    ChallengeDifficulty level, {
+    List<ChallengeKind>? order,
+  }) {
+    if (!_training || _leaving) return;
+    _nextTimer?.cancel();
+    _typedFocus.unfocus();
+    setState(() {
+      _completionReady = _finished = false;
+      _practiceTime.reset();
+      _practiceQr = null;
+      _session = ChallengeSession(
+        kind: widget.kind,
+        difficulty: level,
+        random: _random,
+        order: order ?? widget.order,
+      );
+      _feedbackCorrect = false;
+      _prepareRound();
+    });
+  }
+
+  Widget _practiceLevel() => PopupMenuButton<ChallengeDifficulty>(
+    key: const ValueKey('practice-difficulty'),
+    tooltip: context.strings.difficulty(_session.difficulty.label),
+    enabled: !_transitioning && !_finished,
+    position: PopupMenuPosition.under,
+    onSelected: _switchDifficulty,
+    itemBuilder: (_) => [
+      for (final level in ChallengeDifficulty.values)
+        CheckedPopupMenuItem(
+          value: level,
+          checked: level == _session.difficulty,
+          child: Text(level.label),
+        ),
+    ],
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 48),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(
+              _session.difficulty.label,
+              style: TextStyle(color: _accent, fontWeight: FontWeight.w600),
+            ),
+          ),
+          Icon(Icons.expand_more_rounded, color: _accent),
+        ],
+      ),
+    ),
+  );
+
   Widget _challengeHeader() {
     final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
     final waiting = widget.waitingAlarms > 0;
@@ -462,7 +601,34 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       padding: const EdgeInsets.fromLTRB(24, 16, 16, 0),
       child: Row(
         children: [
-          if (!keyboardVisible || waiting) ...[
+          if (_canChangeDifficulty) ...[
+            Expanded(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: _practiceLevel(),
+              ),
+            ),
+            if ((mistake || success) && !keyboardVisible)
+              Flexible(
+                child: Semantics(
+                  liveRegion: true,
+                  excludeSemantics: true,
+                  label: _feedback,
+                  child: Text(
+                    success
+                        ? context.strings.correctAnswerShort
+                        : _session.completedSteps == 0
+                        ? context.strings.firstStageShort
+                        : context.strings.backOneStageShort,
+                    style: TextStyle(
+                      color: mistake
+                          ? Theme.of(context).colorScheme.error
+                          : _accent,
+                    ),
+                  ),
+                ),
+              ),
+          ] else if (!keyboardVisible || waiting) ...[
             if (widget.alarmAction == null)
               Icon(
                 success
@@ -552,8 +718,122 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     return size.width >= 600 && size.height < 550;
   }
 
+  void _leaveResults() {
+    if (!_training ||
+        !_finished ||
+        _leaving ||
+        !_visible ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      return;
+    }
+    _leaving = true;
+    widget.onComplete();
+  }
+
+  Widget _practiceResult() {
+    final s = context.strings;
+    final level = _session.difficulty;
+    final harder = _canChangeDifficulty && level != ChallengeDifficulty.extreme;
+    final elapsed = _practiceTime.elapsed;
+    final seconds = elapsed.inSeconds.remainder(60).toString().padLeft(2, '0');
+    final theme = Theme.of(context).textTheme;
+    void play(ChallengeDifficulty difficulty) {
+      if (_finished && _visible) _restartPractice(difficulty);
+    }
+
+    return Scaffold(
+      key: const ValueKey('practice-result'),
+      backgroundColor: _background,
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Icon(
+                    Icons.check_circle_outline_rounded,
+                    size: 52,
+                    color: _accent,
+                  ),
+                  const SizedBox(height: 16),
+                  Semantics(
+                    header: true,
+                    liveRegion: true,
+                    child: Text(
+                      s.practiceComplete,
+                      textAlign: TextAlign.center,
+                      style: theme.headlineSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    [
+                      widget.kind.label,
+                      if (_canChangeDifficulty) level.label,
+                    ].join(' · '),
+                    textAlign: TextAlign.center,
+                    style: theme.titleMedium?.copyWith(color: _muted),
+                  ),
+                  const SizedBox(height: 24),
+                  Wrap(
+                    alignment: WrapAlignment.center,
+                    spacing: 24,
+                    runSpacing: 8,
+                    children: [
+                      Text(
+                        s.practiceElapsed('${elapsed.inMinutes}:$seconds'),
+                        style: theme.titleMedium,
+                      ),
+                      Text(
+                        s.practiceErrors(_session.mistakes),
+                        style: theme.titleMedium,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 32),
+                  if (harder) ...[
+                    FilledButton(
+                      key: const ValueKey('practice-harder'),
+                      onPressed: () =>
+                          play(ChallengeDifficulty.values[level.index + 1]),
+                      child: Text(
+                        s.practiceHarder,
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    OutlinedButton(
+                      onPressed: () => play(level),
+                      child: Text(s.tryAgain, textAlign: TextAlign.center),
+                    ),
+                  ] else
+                    FilledButton(
+                      onPressed: () => play(level),
+                      child: Text(s.tryAgain, textAlign: TextAlign.center),
+                    ),
+                  const SizedBox(height: 8),
+                  TextButton(
+                    key: const ValueKey('practice-done'),
+                    onPressed: _leaveResults,
+                    child: Text(s.done),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (_training && _finished) return _practiceResult();
     final currentNumber = _currentNumber;
     return PopScope(
       canPop: widget.practice,
@@ -691,52 +971,51 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
               onMatched: (_) => _answer(true),
               onMistake: () => _answer(false),
             ),
-    ChallengeKind.shake => ShakeTask(
-      key: ValueKey('shake-$_roundSerial'),
-      difficulty: widget.difficulty,
-      onComplete: () => _answer(true),
+    ChallengeKind.shake => TickerMode(
+      enabled: !_training || _visible,
+      child: ShakeTask(
+        key: ValueKey('shake-$_roundSerial'),
+        difficulty: _session.difficulty,
+        onComplete: () => _answer(true),
+      ),
     ),
-    ChallengeKind.maze => MazeTask(
-      key: ValueKey('maze-$_roundSerial'),
-      difficulty: widget.difficulty,
-      practice: widget.practice,
-      onComplete: () => _answer(true),
-      onMistake: () => _answer(false),
+    ChallengeKind.maze => TickerMode(
+      enabled: !_training || _visible,
+      child: MazeTask(
+        key: ValueKey('maze-$_roundSerial'),
+        difficulty: _session.difficulty,
+        practice: widget.practice,
+        onComplete: () => _answer(true),
+        onMistake: () => _answer(false),
+      ),
     ),
     ChallengeKind.flags => FlagTask(
       key: ValueKey('flags-$_roundSerial'),
       question: _flag,
       progress: _stageProgress(),
-      difficulty: widget.difficulty,
+      difficulty: _session.difficulty,
       onAnswer: _answer,
       onReviewDone: _reviewFlag ? () => setState(_prepareRound) : null,
     ),
     ChallengeKind.mixed => const SizedBox.shrink(),
   };
 
-  Widget _instruction(String title, String subtitle) => Column(
-    children: [
-      Text(
-        title,
-        textAlign: TextAlign.center,
-        style: TextStyle(
-          fontSize: 22,
-          fontWeight: FontWeight.w600,
-          color: _text,
-        ),
-      ),
-      const SizedBox(height: 8),
-      Text(
-        subtitle,
-        textAlign: TextAlign.center,
-        style: TextStyle(color: _muted, fontSize: 15, height: 1.5),
-      ),
-    ],
-  );
+  bool get _canSubmit {
+    if (_finished || _transitioning || _session.isComplete) return false;
+    return switch (_activeKind) {
+      ChallengeKind.math => int.tryParse(_typedAnswer.text) != null,
+      ChallengeKind.mirror => MirrorTextQuestion.answerKey(
+        _typedAnswer.text,
+      ).isNotEmpty,
+      ChallengeKind.captcha => _typedAnswer.text.trim().isNotEmpty,
+      _ => false,
+    };
+  }
 
   void _submitTextAnswer() {
-    if (_finished || _transitioning || _session.isComplete) return;
+    if (!_canSubmit) return;
     final correct = switch (_activeKind) {
+      ChallengeKind.math => int.parse(_typedAnswer.text) == _math!.answer,
       ChallengeKind.mirror => _mirror!.accepts(_typedAnswer.text),
       ChallengeKind.captcha => _captcha!.accepts(_typedAnswer.text),
       _ => false,
@@ -749,7 +1028,11 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     children: [
       Text(
         mirrored
-            ? appStrings.readTheMirroredPhraseAndTypeItLabel
+            ? _mirror!.strict
+                  ? appStrings.matchCaseAndPunctuation
+                  : appStrings.readTheMirroredPhraseAndTypeItLabel
+            : _captcha!.caseSensitive
+            ? appStrings.matchLetterCase
             : appStrings.captchaInstructions,
         textAlign: TextAlign.center,
         style: TextStyle(color: _muted, fontSize: 15, height: 1.5),
@@ -803,7 +1086,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
         keyboardType: mirrored
             ? TextInputType.text
             : TextInputType.visiblePassword,
-        textCapitalization: mirrored
+        textCapitalization: mirrored || _captcha!.caseSensitive
             ? TextCapitalization.none
             : TextCapitalization.characters,
         textInputAction: TextInputAction.done,
@@ -814,7 +1097,9 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
         decoration: InputDecoration(
           labelText: mirrored ? appStrings.answer : appStrings.code,
           floatingLabelBehavior: FloatingLabelBehavior.never,
-          helperText: mirrored
+          helperText: _session.difficulty == ChallengeDifficulty.extreme
+              ? null
+              : mirrored
               ? appStrings.punctuationIsOptional
               : appStrings.caseDoesntMatter,
           errorText: _feedback != null && !_feedbackCorrect
@@ -826,15 +1111,18 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
         onSubmitted: (_) => _submitTextAnswer(),
       ),
       const SizedBox(height: 14),
-      FilledButton(
-        key: const ValueKey('typed-challenge-submit'),
-        onPressed: _transitioning || _finished ? null : _submitTextAnswer,
-        child: Semantics(
-          liveRegion: true,
-          child: Text(
-            _transitioning
-                ? appStrings.correctAnswerShort
-                : appStrings.checkAnswer,
+      ValueListenableBuilder(
+        valueListenable: _typedAnswer,
+        builder: (_, _, _) => FilledButton(
+          key: const ValueKey('typed-challenge-submit'),
+          onPressed: _canSubmit ? _submitTextAnswer : null,
+          child: Semantics(
+            liveRegion: true,
+            child: Text(
+              _transitioning
+                  ? appStrings.correctAnswerShort
+                  : appStrings.checkAnswer,
+            ),
           ),
         ),
       ),
@@ -875,32 +1163,45 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       seed: question.decorationSeed,
       palette: context.palette,
     ),
-    child: Row(
-      key: const ValueKey('captcha-glyphs'),
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-      children: [
-        for (var index = 0; index < question.code.length; index += 1)
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              child: Transform.rotate(
-                angle: question.rotations[index],
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    question.code[index],
-                    key: ValueKey('captcha-glyph-$index'),
-                    style: TextStyle(
-                      color: _text,
-                      fontSize: 34,
-                      fontWeight: FontWeight.w700,
+    child: LayoutBuilder(
+      builder: (context, bounds) {
+        final length = question.code.length;
+        final split =
+            question.caseSensitive &&
+            bounds.maxWidth < MediaQuery.textScalerOf(context).scale(280);
+        final columns = split ? length ~/ 2 : length;
+        return Column(
+          key: const ValueKey('captcha-glyphs'),
+          children: [
+            for (var start = 0; start < length; start += columns)
+              Row(
+                children: [
+                  for (var index = start; index < start + columns; index += 1)
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Transform.rotate(
+                          angle: question.rotations[index],
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              question.code[index],
+                              key: ValueKey('captcha-glyph-$index'),
+                              style: TextStyle(
+                                color: _text,
+                                fontSize: 34,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
+                ],
               ),
-            ),
-          ),
-      ],
+          ],
+        );
+      },
     ),
   );
 
@@ -935,7 +1236,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
             ],
             decoration: InputDecoration(
               labelText: appStrings.answer,
-              suffixIcon: widget.difficulty != ChallengeDifficulty.extreme
+              suffixIcon: _session.difficulty != ChallengeDifficulty.extreme
                   ? null
                   : IconButton(
                       tooltip: appStrings.flipSign,
@@ -955,15 +1256,16 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
                     ),
             ),
             textInputAction: TextInputAction.done,
-            onSubmitted: (_) =>
-                _answer(int.tryParse(_typedAnswer.text) == question.answer),
+            onSubmitted: (_) => _submitTextAnswer(),
           ),
           const SizedBox(height: 12),
-          _answerButton(
-            label: appStrings.check,
-            accent: true,
-            onPressed: () =>
-                _answer(int.tryParse(_typedAnswer.text) == question.answer),
+          ValueListenableBuilder(
+            valueListenable: _typedAnswer,
+            builder: (_, _, _) => _answerButton(
+              label: appStrings.check,
+              accent: true,
+              onPressed: _canSubmit ? _submitTextAnswer : null,
+            ),
           ),
         ],
       );
@@ -1241,6 +1543,12 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
     );
   }
 
+  bool get _canReplayPattern =>
+      !_hard ||
+      (widget.practice &&
+          (_session.difficulty != ChallengeDifficulty.extreme ||
+              _accessibleNavigation));
+
   Widget _buildMemory() {
     final pattern = _memory!;
     final s = context.strings;
@@ -1256,12 +1564,18 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
       hint: _memoryMistake
           ? s.someSquaresDontMatchCompareYourAnswer
           : _showPattern
-          ? s.markedSquares(pattern.cells.length)
+          ? [
+              s.markedSquares(pattern.cells.length),
+              if (_session.difficulty == ChallengeDifficulty.extreme &&
+                  !_accessibleNavigation)
+                '${pattern.previewDuration.inSeconds} ${s.s}',
+            ].join(' · ')
           : s.ofSelected(_selected.length, pattern.cells.length),
       cell: (context, index) {
         final target = pattern.cells.contains(index);
         final selected = _selected.contains(index);
-        final marked = _showPattern ? target : selected;
+        // A paused preview must not remain legible under a translucent menu.
+        final marked = _showPattern ? (_visible && target) : selected;
         final missed = _memoryMistake && target && !selected;
         final wrong = _memoryMistake && selected && !target;
         final color = wrong
@@ -1344,10 +1658,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
             onPressed: _memoryMistake
                 ? () => setState(_prepareRound)
                 : _showPattern
-                ? () {
-                    _previewTimer?.cancel();
-                    setState(() => _showPattern = false);
-                  }
+                ? _endPreview
                 : _selected.length == pattern.cells.length
                 ? () {
                     if (identical(pattern, _memory) &&
@@ -1366,7 +1677,7 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
               textAlign: TextAlign.center,
             ),
           ),
-          if (!_showPattern && !_memoryMistake && (!_hard || widget.practice))
+          if (!_showPattern && !_memoryMistake && _canReplayPattern)
             TextButton(
               onPressed: () => setState(_startPreview),
               style: TextButton.styleFrom(
@@ -1383,33 +1694,68 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
   Widget _buildStroop() {
     final question = _stroop!;
     final readWord = question.target == StroopTarget.word;
-    final extreme = widget.difficulty == ChallengeDifficulty.extreme;
     final compact = MediaQuery.sizeOf(context).height < 680;
+    final s = context.strings;
+    final prompts = [
+      s.whatColorIsTheText,
+      s.nameTheInk,
+      s.ignoreTheWord,
+      s.whichPaint,
+      s.lookAtTheInk,
+      if (_hard) ...[
+        s.whatWordIsWritten,
+        s.readTheWord,
+        s.whichColorIsNamed,
+        question.byInk ? s.ignoreTheInk : s.matchTheText,
+        s.readTheLetters,
+        question.byInk ? s.matchTheText : s.ignoreTheInk,
+      ],
+    ];
+    final prompt = (readWord ? 5 : 0) + _wording;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (_hard)
-          IndexedStack(
-            key: _stroopPrompt,
-            index: (question.byInk ? 2 : 0) + (readWord ? 1 : 0),
-            alignment: Alignment.center,
-            children: [
-              for (final cue in [
-                appStrings.chooseByButtonLabel,
-                if (extreme) appStrings.chooseByButtonInk,
-              ])
-                for (final prompt in [
-                  appStrings.whatColorIsTheText,
-                  appStrings.whatWordIsWritten,
+        // Reserve the largest localized prompt and cue across rounds so
+        // that neither the card nor the answers move when the rule changes.
+        Column(
+          key: _stroopPrompt,
+          children: [
+            IndexedStack(
+              index: prompt,
+              alignment: Alignment.center,
+              children: [
+                for (final title in prompts)
+                  Text(
+                    title,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: compact ? 17 : 22,
+                      height: 1.18,
+                      fontWeight: FontWeight.w600,
+                      color: _text,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            IndexedStack(
+              index: question.byInk ? 1 : 0,
+              alignment: Alignment.center,
+              children: [
+                for (final cue in [
+                  _hard ? s.chooseByButtonLabel : s.focusOnTheInkColor,
+                  if (_session.difficulty == ChallengeDifficulty.extreme)
+                    s.chooseByButtonInk,
                 ])
-                  _instruction(prompt, cue),
-            ],
-          )
-        else
-          _instruction(
-            appStrings.whatColorIsTheText,
-            appStrings.focusOnTheInkColor,
-          ),
+                  Text(
+                    cue,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: _muted, fontSize: 15, height: 1.5),
+                  ),
+              ],
+            ),
+          ],
+        ),
         SizedBox(height: compact ? 12 : 24),
         Container(
           key: const ValueKey('stroop-card'),
@@ -1506,6 +1852,13 @@ class _ChallengeScreenState extends State<ChallengeScreen> {
               ],
             );
           },
+        ),
+        const SizedBox(height: 10),
+        OutlinedButton(
+          key: const ValueKey('stroop-none'),
+          style: OutlinedButton.styleFrom(minimumSize: const Size(48, 52)),
+          onPressed: () => _answer(question.acceptsNone),
+          child: Text(s.noCorrectAnswer, textAlign: TextAlign.center),
         ),
       ],
     );

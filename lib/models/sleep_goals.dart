@@ -8,7 +8,14 @@ class SleepGoals {
   });
   final int? durationMinutes, bedMinute, wakeMinute, toleranceMinutes;
   bool get hasSchedule =>
-      bedMinute != null && wakeMinute != null && toleranceMinutes != null;
+      (bedMinute != null || wakeMinute != null) && toleranceMinutes != null;
+  SleepGoals withBedtime(int minute) => SleepGoals(
+    durationMinutes: durationMinutes,
+    bedMinute: minute,
+    wakeMinute: wakeMinute,
+    toleranceMinutes: toleranceMinutes,
+  );
+
   bool get isEmpty => durationMinutes == null && !hasSchedule;
   Map<String, Object?> toJson() => {
     'durationMinutes': durationMinutes,
@@ -27,6 +34,37 @@ class SleepGoals {
       bedMinute: valid('bedMinute', 0, 1439),
       wakeMinute: valid('wakeMinute', 0, 1439),
       toleranceMinutes: valid('toleranceMinutes', 0, 720),
+    );
+  }
+
+  /// Only require saved offsets and estimates for the selected goals.
+  (int?, int?) deviations({
+    required DateTime asleep,
+    required DateTime awake,
+    required int? latency,
+    required Map? zone,
+  }) {
+    int? distance(DateTime at, int? goal, String offsetKey, String timeKey) {
+      final offset = zone?[offsetKey];
+      if (goal == null ||
+          offset is! int ||
+          zone?[timeKey] != at.millisecondsSinceEpoch) {
+        return null;
+      }
+      final local = wallTime(at, offset);
+      return clockDistance(local.hour * 60 + local.minute, goal);
+    }
+
+    return (
+      latency == null || zone?['bedAt'] != asleep.millisecondsSinceEpoch
+          ? null
+          : distance(
+              estimatedBedtime(asleep, latency),
+              bedMinute,
+              'bedOffsetMinutes',
+              'bedtimeAt',
+            ),
+      distance(awake, wakeMinute, 'wakeOffsetMinutes', 'wakeAt'),
     );
   }
 

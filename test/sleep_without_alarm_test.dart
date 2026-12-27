@@ -67,7 +67,7 @@ void main() {
 
       await waitFor(prompt);
       await tap(prompt);
-      expect(find.text(appStrings.wakeTimeEstimateHint), findsNothing);
+      expect(find.textContaining('Время можно уточнить'), findsNothing);
       expect(find.text(appStrings.chooseSleepTime), findsOneWidget);
       await tap(save);
       expect(find.byType(SleepReview), findsOneWidget);

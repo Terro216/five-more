@@ -4,6 +4,33 @@ import 'package:five_more/features/challenges/challenge_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('invisible typography never becomes part of a strict answer', () {
+    const source = 'На рас\u00adсвете\u200b уже светло\ufe0f. Ёж проснулся!';
+    const visible = 'На рассвете уже светло. Ёж проснулся!';
+    expect(MirrorTextQuestion.clean(source), visible);
+    final strict = const MirrorTextQuestion(source)
+        .forDifficulty(ChallengeDifficulty.extreme);
+    expect(strict.accepts(visible), isTrue);
+    expect(strict.accepts(visible.replaceAll('Ё', 'Е')), isFalse);
+    expect(strict.accepts(visible.replaceAll('!', '')), isFalse);
+    expect(
+      MirrorTextQuestion.clean('Это ссылка http\u00ads://example.test'),
+      isNull,
+    );
+  });
+
+  test(
+    'extreme mirror checks punctuation, case, and ё for downloaded text too',
+    () {
+      final phrase = const MirrorTextQuestion('Ещё пять? Подъём — сейчас!')
+          .forDifficulty(ChallengeDifficulty.extreme);
+      expect(phrase.accepts('Ещё пять? Подъём - сейчас!'), isTrue);
+      expect(phrase.accepts('Ещё пять? Подъём — сейчас'), isFalse);
+      expect(phrase.accepts('Ещё пять? подъём — сейчас!'), isFalse);
+      expect(phrase.accepts('Еще пять? Подъем — сейчас!'), isFalse);
+    },
+  );
+
   test(
     'mirror accepts complete readable phrases with normal typing variations',
     () {
@@ -33,7 +60,15 @@ void main() {
             previous: first.text,
           );
           expect(second.text, isNot(first.text));
-          expect(RegExp(r'^[а-яё ]+$').hasMatch(first.text), isTrue);
+          if (difficulty == ChallengeDifficulty.extreme) {
+            expect(first.accepts(first.text.toLowerCase()), isFalse);
+            expect(
+              first.accepts(first.text.substring(0, first.text.length - 1)),
+              isFalse,
+            );
+          } else {
+            expect(RegExp(r'^[а-яё ]+$').hasMatch(first.text), isTrue);
+          }
           expect(first.accepts(first.text), isTrue);
           lengths.add(first.text.length);
         }
@@ -52,7 +87,10 @@ void main() {
           final question = generateCaptchaQuestion(random, difficulty);
           expect(question.code.length, [4, 5, 8, 10][difficulty.index]);
           expect(
-            question.code.split('').every(captchaAlphabet.contains),
+            question.code
+                .toUpperCase()
+                .split('')
+                .every(captchaAlphabet.contains),
             isTrue,
           );
           expect(RegExp('[A-Z]').hasMatch(question.code), isTrue);
@@ -66,8 +104,13 @@ void main() {
           expect(() => question.rotations[0] = 1, throwsUnsupportedError);
           expect(
             question.accepts('  ${question.code.toLowerCase()}  '),
-            isTrue,
+            difficulty != ChallengeDifficulty.extreme,
           );
+          expect(question.accepts(question.code), isTrue);
+          if (difficulty == ChallengeDifficulty.extreme) {
+            expect(RegExp('[a-z]').hasMatch(question.code), isTrue);
+            expect(question.accepts(question.code.toUpperCase()), isFalse);
+          }
           expect(question.accepts(question.code.substring(1)), isFalse);
           expect(question.accepts('${question.code}A'), isFalse);
           expect(question.accepts(question.code.split('').join(' ')), isFalse);

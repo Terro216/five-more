@@ -1,8 +1,54 @@
+import 'package:five_more/features/alarms/alarm_editor.dart';
 import 'package:five_more/widgets/exact_slider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'first hour uses two thirds of the budget and typing stays exact',
+    (tester) async {
+      var saved = 15;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, update) => ExactSlider(
+                label: 'Переносы',
+                unit: 'мин',
+                min: 0,
+                max: 300,
+                value: saved,
+                steps: snoozeBudgetSteps,
+                onChanged: (v) => update(() => saved = v),
+              ),
+            ),
+          ),
+        ),
+      );
+      Slider slider() => tester.widget<Slider>(find.byType(Slider));
+      for (final (pos, expected) in [
+        (0, 0),
+        (1, 1),
+        (59, 59),
+        (60, 60),
+        (61, 65),
+        (72, 120),
+        (73, 130),
+        (90, 300),
+      ]) {
+        slider().onChanged!(pos.toDouble());
+        await tester.pump();
+        expect(saved, expected);
+        expect(slider().value, pos);
+      }
+      expect(slider().max, 90);
+      await tester.enterText(find.byType(TextField), '127');
+      await tester.pump();
+      expect(saved, 127);
+      expect(slider().semanticFormatterCallback!(slider().value), '127 мин');
+    },
+  );
+
   testWidgets(
     'invalid exact edits remain visible and nap can exceed slider range',
     (tester) async {

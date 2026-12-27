@@ -9,6 +9,7 @@ import '../../models/sleep_entry.dart';
 import '../../services/native_extras.dart';
 import '../../services/sleep_journal.dart';
 import '../../services/sync_service.dart';
+import '../../widgets/duration_editor.dart';
 import '../../widgets/time_composer.dart';
 
 class BedtimeScreen extends StatefulWidget {
@@ -184,44 +185,30 @@ class _BedtimeScreenState extends State<BedtimeScreen>
               ),
             ),
           ),
-        const SizedBox(height: 8),
-        Text(
-          context.strings.recordForUpTo5MinutesAdd,
-          style: TextStyle(
-            color: context.palette.muted,
-            fontSize: 12,
-            height: 1.5,
-          ),
-        ),
-        const SizedBox(height: 24),
-        DropdownButtonFormField<int>(
-          initialValue: journal.fallingAsleepMinutes,
-          decoration: InputDecoration(
-            labelText: context.strings.timeToFallAsleep,
-          ),
-          items: {0, 10, 20, 30, 45, 60, journal.fallingAsleepMinutes}
-              .map(
-                (v) => DropdownMenuItem(
-                  value: v,
-                  child: Text(context.strings.minutesShort(v)),
-                ),
-              )
-              .toList(),
-          onChanged: _busy
+        const SizedBox(height: 20),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.timelapse_rounded),
+          title: Text(context.strings.timeToFallAsleep),
+          subtitle: Text(appDuration(journal.fallingAsleepMinutes)),
+          trailing: const Icon(Icons.edit_outlined),
+          onTap: _busy || !journal.ready
               ? null
-              : (value) {
-                  if (value != null) {
-                    _run(() => journal.setFallingAsleepMinutes(value));
+              : () async {
+                  final picked = await editDuration(
+                    context,
+                    title: context.strings.timeToFallAsleep,
+                    initial: journal.fallingAsleepMinutes,
+                    max: 120,
+                  );
+                  if (picked != null && mounted) {
+                    await _run(() => journal.setFallingAsleepMinutes(picked));
                   }
                 },
         ),
-        const SizedBox(height: 24),
         SwitchListTile.adaptive(
           contentPadding: EdgeInsets.zero,
           title: Text(context.strings.remindMeAtBedtime),
-          subtitle: Text(
-            context.strings.theNotificationOpensYourMorningRecordings,
-          ),
           value: journal.reminder,
           onChanged: _busy || !journal.ready
               ? null
@@ -244,7 +231,7 @@ class _BedtimeScreenState extends State<BedtimeScreen>
             ),
           ),
           trailing: const Icon(Icons.edit_outlined),
-          onTap: _busy
+          onTap: _busy || !journal.ready
               ? null
               : () async {
                   final picked = await editClock(

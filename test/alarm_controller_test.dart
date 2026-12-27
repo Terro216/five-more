@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:five_more/app/alarm_controller.dart';
+import 'package:five_more/l10n/strings.dart';
 import 'package:five_more/models/alarm.dart';
 import 'package:five_more/services/alarm_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,6 +27,57 @@ void main() {
     await controller.initialize(startPolling: false);
     expect(controller.alarms, hasLength(1));
     expect(gateway.scheduleCalls, isEmpty);
+  });
+
+  test(
+    'an editor queued behind a native dismissal cannot arm the same alarm',
+    () async {
+      gateway.nativeAlarms[alarm.id] = alarm;
+      await controller.initialize(startPolling: false);
+      final block = Completer<void>();
+      gateway.beforeSchedule = () => block.future;
+      final saving = controller.saveAlarm(
+        const Alarm(id: 'other', hour: 7, minute: 5),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final refresh = controller.poll();
+      final edit = controller.saveAlarm(
+        alarm.copyWith(minute: 45),
+        original: alarm,
+        preserveEnabled: true,
+      );
+      gateway.nativeAlarms[alarm.id] = alarm.copyWith(enabled: false);
+      gateway.pendingEvents.add(
+        AlarmEvent(
+          eventId: 'dismiss',
+          alarmId: alarm.id,
+          occurrenceId: 'morning',
+          type: 'dismissed',
+          at: DateTime(2026, 12, 21, 7, 31),
+        ),
+      );
+      block.complete();
+      await saving;
+      await refresh;
+      final result = await edit;
+      expect(result.ok, isFalse);
+      expect(result.error, appStrings.alarmChangedWhileEditing);
+      expect(gateway.scheduleCalls.single.id, 'other');
+      expect(controller.alarmById(alarm.id)?.enabled, isFalse);
+    },
+  );
+
+  test('old editor cannot overwrite a newer configuration with the same enabled state', () async {
+    gateway.nativeAlarms[alarm.id] = alarm;
+    await controller.initialize(startPolling: false);
+    await controller.saveAlarm(alarm.copyWith(hour: 8));
+    final result = await controller.saveAlarm(
+      alarm.copyWith(minute: 45),
+      original: alarm,
+    );
+    expect(result.error, appStrings.alarmChangedWhileEditing);
+    expect(gateway.scheduleCalls, hasLength(1));
+    expect(controller.alarms.single.hour, 8);
   });
 
   test('schedule denial never presents a newly enabled alarm', () async {

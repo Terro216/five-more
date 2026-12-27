@@ -247,6 +247,11 @@ void main() {
         );
       }
     }
+    expect(completions, 0);
+    final done = find.byKey(const ValueKey('practice-done'));
+    await tester.ensureVisible(done);
+    await tester.tap(done);
+    await tester.tap(done);
     expect(completions, 1);
     await tester.pump(const Duration(seconds: 2));
     expect(completions, 1);

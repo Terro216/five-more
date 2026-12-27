@@ -119,6 +119,12 @@ String appClock(int hour, int minute) {
   return clock.format(DateTime(2000, 1, 1, hour, minute));
 }
 
+String appDuration(int minutes) {
+  if (minutes < 60) return appStrings.minutesShort(minutes);
+  if (minutes % 60 == 0) return '${minutes ~/ 60} ${appStrings.hr}';
+  return appStrings.hoursMinutes(minutes ~/ 60, minutes % 60);
+}
+
 String appClockMinute(int minute) => appClock(minute ~/ 60, minute % 60);
 
 String appDateTime(DateTime date) =>

@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:five_more/features/history/history_view.dart';
+import 'package:five_more/features/history/history_plot.dart';
+import 'package:five_more/models/sleep_entry.dart';
+import 'package:five_more/models/sleep_goals.dart';
 import 'package:five_more/l10n/strings.dart';
 import 'package:five_more/services/local_database.dart';
 import 'package:five_more/services/native_extras.dart';
@@ -221,12 +224,29 @@ void main() {
     },
   );
 
-  for (final legacy in [true, false]) {
+  for (final (legacy, count) in [
+    (true, 3),
+    (false, 3),
+    (false, 1),
+    (false, 2),
+  ]) {
+    final emptySleep = count == 2;
     testWidgets(
-      'server summary is scoped separately from local event pages (legacy $legacy)',
+      'server summary is scoped separately from local event pages (legacy $legacy, count $count)',
       (tester) async {
         late SyncService sync;
-        final journal = SleepJournal()..ready = true;
+        final journal = SleepJournal()
+          ..ready = true
+          ..entries = [
+            SleepEntry(
+              occurrenceId: 'local',
+              wokeAt: _from,
+              bedAt: _from.subtract(const Duration(hours: 8)),
+              sleepQuality: 4,
+              wakeQuality: 3,
+            ),
+          ]
+          ..goals = const SleepGoals(durationMinutes: 455);
         addTearDown(journal.dispose);
         await tester.runAsync(() async {
           sync = await _service(
@@ -234,21 +254,23 @@ void main() {
                 ? _response({
                     ..._summary,
                     'summaryVersion': legacy ? 1 : 2,
-                    'eventCount': 3,
+                    'eventCount': count,
                     'snoozes': 2,
                     'snoozedMinutes': 11,
                     'snoozeDays': [
                       {'day': '2026-11-02', 'value': 2},
                     ],
-                    'sleepDays': [
-                      {
-                        'at': _from.millisecondsSinceEpoch,
-                        'hours': 7,
-                        'sleepQuality': 2,
-                        'wakeQuality': 5,
-                        'samples': 1,
-                      },
-                    ],
+                    'sleepDays': emptySleep
+                        ? []
+                        : [
+                            {
+                              'at': _from.millisecondsSinceEpoch,
+                              'hours': 7,
+                              'sleepQuality': 2,
+                              'wakeQuality': 5,
+                              'samples': 1,
+                            },
+                          ],
                   })
                 : _response({
                     'records': [_record],
@@ -282,8 +304,13 @@ void main() {
         expect(find.text(appStrings.loadedForThisPeriod(1)), findsOneWidget);
         expect(
           find.text(appStrings.archiveCoverage(1, 3)),
-          legacy ? findsNothing : findsOneWidget,
+          legacy || count != 3 ? findsNothing : findsOneWidget,
         );
+        expect(
+          find.text(appStrings.matchingEventCounts(1)),
+          count == 1 ? findsOneWidget : findsNothing,
+        );
+        expect(find.textContaining('могут ещё не попасть'), findsNothing);
         expect(
           find.text(appStrings.olderSummary),
           legacy ? findsOneWidget : findsNothing,
@@ -294,8 +321,17 @@ void main() {
         );
         expect(
           find.text(appStrings.syncedSleep),
-          legacy ? findsNothing : findsOneWidget,
+          legacy || emptySleep ? findsNothing : findsOneWidget,
         );
+        expect(
+          find.text(appStrings.sleepFromPhone),
+          emptySleep ? findsOneWidget : findsNothing,
+        );
+        final chart = tester
+            .widgetList<DataPlot>(find.byType(DataPlot))
+            .singleWhere((p) => p.duration == PlotDuration.hours);
+        expect(chart.points.single.value, legacy || emptySleep ? 8 : 7);
+        expect(chart.target, 455 / 60);
         expect(
           find.text(appStrings.unfinishedEvents(1)),
           legacy ? findsOneWidget : findsNothing,

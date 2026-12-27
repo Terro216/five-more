@@ -26,6 +26,97 @@ AlarmEvent e(
 );
 
 void main() {
+  test('a freshly armed nap stays separate from a nearby manual night', () {
+    final wake = DateTime(2026, 12, 24, 7);
+    final nap = wake.add(const Duration(minutes: 25));
+    final manual = SleepEntry(
+      occurrenceId: 'manual:night',
+      bedAt: DateTime(2026, 12, 23, 23),
+      wokeAt: wake,
+      wakeSource: 'manual',
+      sleepQuality: 3,
+      wakeQuality: 4,
+    );
+    final journal = SleepJournal()..entries = [manual];
+    addTearDown(journal.dispose);
+    final first = e('a', 'alarm', 'night', 'dismissed', wake);
+    final last = e('b', 'alarm', 'nap', 'dismissed', nap);
+    final setup = e(
+      'c',
+      'alarm',
+      'new',
+      'armed',
+      wake.add(const Duration(minutes: 5)),
+      due: nap,
+    );
+    // Absent evidence of a separate nap, keep the near-time match.
+    expect(journal.reviewFor(journal.sessionsFor([last]).single), manual);
+    expect(
+      journal.reviewFor(journal.sessionsFor([setup, last]).single),
+      isNull,
+    );
+    final sessions = journal.sessionsFor([first, setup, last]);
+    expect(sessions.map(journal.reviewFor), [manual, null]);
+    expect(sessions.last.occurrences, ['nap']);
+    expect(sessions.last.bedtimeCandidate, isNull);
+    final separate = SleepEntry(
+      occurrenceId: 'nap',
+      occurrences: const ['nap'],
+      separate: true,
+      bedAt: wake.add(const Duration(minutes: 10)),
+      wokeAt: nap,
+      sleepQuality: 4,
+      wakeQuality: 3,
+    );
+    journal.entries = [manual, separate];
+    expect(journal.sessionsFor([first, last]).map(journal.reviewFor), [
+      manual,
+      separate,
+    ]);
+  });
+
+  test('a split uses only the gap after the penultimate dismissal, including midnight', () {
+    final last = DateTime(2026, 12, 25, 0, 20);
+    final session = SleepSession.fromEvents([
+      e('1', 'a', 'a', 'dismissed', DateTime(2026, 12, 24, 23, 30)),
+      e('2', 'b', 'b', 'dismissed', DateTime(2026, 12, 24, 23, 55)),
+      e('3', 'c', 'c', 'dismissed', last),
+    ]).single;
+    expect(session.splitBedtime(23, 45, last), isNull);
+    expect(session.splitBedtime(23, 59, last), DateTime(2026, 12, 24, 23, 59));
+    expect(session.splitBedtime(0, 5, last), DateTime(2026, 12, 25, 0, 5));
+    expect(session.splitBedtime(0, 20, last), isNull);
+    expect(session.splitBedtime(0, 30, last), isNull);
+    expect(session.splitBedtime(0, 15, DateTime(2026, 12, 25, 0, 10)), isNull);
+  });
+
+  test(
+    'same alarm without a new setup crosses midnight once and respects a split',
+    () {
+      final t = DateTime(2026, 12, 24, 23, 55);
+      final events = [
+        e('1', 'a', 'first', 'dismissed', t),
+        e('2', 'a', 'second', 'dismissed', t.add(const Duration(minutes: 25))),
+        e(
+          '3',
+          'preview:a',
+          'test',
+          'dismissed',
+          t.add(const Duration(minutes: 30)),
+        ),
+        e('4', 'a', 'day', 'dismissed', t.add(const Duration(hours: 7))),
+      ];
+      final sessions = SleepSession.fromEvents(events.reversed.toList());
+      expect(sessions, hasLength(2));
+      expect(sessions.first.id, 'first');
+      expect(sessions.first.occurrences, ['first', 'second']);
+      expect(sessions.first.lastEvent.at.day, 25);
+      expect(
+        SleepSession.fromEvents(events, separateOccurrences: {'second'}),
+        hasLength(3),
+      );
+    },
+  );
   test('short daytime setup is not evidence of bedtime', () {
     final start = DateTime(2026, 11, 10, 15);
     final session = SleepSession.fromEvents([
@@ -237,6 +328,12 @@ void main() {
       addTearDown(journal.dispose);
       // Berlin jumps from 02:00 to 03:00 during this 20-minute interval.
       final asleep = DateTime(2026, 3, 29, 3, 10);
+      final session = SleepSession.fromEvents([
+        e('1', 'a', 'first', 'dismissed', DateTime(2026, 3, 29, 1, 50)),
+        e('2', 'b', 'last', 'dismissed', asleep),
+      ]).single;
+      expect(session.splitBedtime(2, 5, asleep), isNull);
+      expect(session.splitBedtime(3, 5, asleep), DateTime(2026, 3, 29, 3, 5));
       await journal.saveEstimate('spring', {
         'source': 'alarm_setup',
         'fallingAsleepMinutes': 20,

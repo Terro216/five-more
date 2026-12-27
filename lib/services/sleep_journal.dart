@@ -4,7 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/strings.dart';
+import '../models/alarm.dart';
 import '../models/sleep_entry.dart';
+import '../models/sleep_session.dart';
 import '../models/sleep_goals.dart';
 import 'local_database.dart';
 import 'native_extras.dart';
@@ -17,16 +19,11 @@ class SleepJournal extends ChangeNotifier {
   Map<String, dynamic> comments = {};
   // Preserve the wall times recorded on the device where the night was rated.
   Map<String, dynamic> sleepTimezones = {};
-  Future<void> setGoals(SleepGoals value) async {
-    final previous = goals;
-    goals = value;
-    try {
-      await _persist();
-    } catch (_) {
-      goals = previous;
-      rethrow;
-    }
-  }
+  Future<void> setGoals(SleepGoals value) => _setSchedule(
+    value,
+    reminder,
+    value.bedMinute ?? bedHour * 60 + bedMinute,
+  );
 
   Future<void> saveEstimate(String id, Map<String, Object?> value) async {
     if (!ready) throw StateError(appStrings.sleepDiaryUnavailable);
@@ -56,7 +53,8 @@ class SleepJournal extends ChangeNotifier {
   int bedMinute = 0;
   int fallingAsleepMinutes = 20;
   bool ready = false;
-  String? error;
+  String? _readError, _reminderError;
+  String? get error => _readError ?? _reminderError;
   bool _disposed = false;
   int _remoteRevision = -1;
   int _remoteNoteRevision = -1;
@@ -99,6 +97,7 @@ class SleepJournal extends ChangeNotifier {
           _remoteRevision != LocalDatabase.instance.remoteJournalRevision) {
         await _readReviews();
       }
+      _readError = null;
       ready = true;
       if (NativeExtras.available) {
         try {
@@ -127,17 +126,30 @@ class SleepJournal extends ChangeNotifier {
           notes.sort((a, b) => a.at.compareTo(b.at));
           final state = await NativeExtras.call<Map>('bedtimeState');
           if (state != null) {
-            error = state['error'] as String?;
-            if (reminder && state['enabled'] != true && error == null) {
-              error = appStrings.bedtimeNotScheduled;
+            _reminderError = state['error'] as String?;
+            if (reminder &&
+                state['enabled'] != true &&
+                _reminderError == null) {
+              _reminderError = appStrings.bedtimeNotScheduled;
             }
-            reminder = state['enabled'] == true && error == null;
+            reminder = state['enabled'] == true && _reminderError == null;
           }
         } catch (_) {
           if (reminder) {
             reminder = false;
-            error = appStrings.bedtimeVerificationError;
+            _reminderError = appStrings.bedtimeVerificationError;
           }
+        }
+      }
+      // Older versions allowed two different bedtimes. Keep a scheduled
+      // reminder at its actual time, otherwise prefer the explicit goal.
+      final target = goals.bedMinute;
+      if (target != null) {
+        if (reminder) {
+          goals = goals.withBedtime(bedHour * 60 + bedMinute);
+        } else {
+          bedHour = target ~/ 60;
+          bedMinute = target % 60;
         }
       }
       if (usesSqlite &&
@@ -145,7 +157,7 @@ class SleepJournal extends ChangeNotifier {
         await _readNotes();
       }
     } catch (_) {
-      error = appStrings.sleepDiaryReadError;
+      _readError = appStrings.sleepDiaryReadError;
     }
     _notify();
   }
@@ -190,7 +202,7 @@ class SleepJournal extends ChangeNotifier {
       if (reviewsChanged) await _readReviews();
       if (notesChanged) await _readNotes();
     } catch (_) {
-      error = appStrings.sleepDiaryReadError;
+      _readError = appStrings.sleepDiaryReadError;
     }
     _notify();
   }
@@ -395,28 +407,52 @@ class SleepJournal extends ChangeNotifier {
     }
   }
 
-  Future<void> configureReminder(bool enabled, int hour, int minute) async {
-    // Native scheduling must succeed before the UI reports an active reminder.
-    await NativeExtras.call<void>('bedtime', {
-      'enabled': enabled,
-      'hour': hour,
-      'minute': minute,
-    });
-    final old = (reminder, bedHour, bedMinute);
+  Future<void> configureReminder(bool enabled, int hour, int minute) {
+    final time = hour * 60 + minute;
+    return _setSchedule(
+      goals.bedMinute == null ? goals : goals.withBedtime(time),
+      enabled,
+      time,
+    );
+  }
+
+  Future<void> _setSchedule(SleepGoals value, bool enabled, int time) async {
+    if (!ready) throw StateError(appStrings.sleepDiaryUnavailable);
+    final old = (reminder, bedHour, bedMinute, goals, _reminderError);
+    final hour = time ~/ 60, minute = time % 60;
+    final schedule =
+        enabled != reminder ||
+        (enabled && (hour != bedHour || minute != bedMinute));
+    Future<void> apply(bool active, int h, int m) => NativeExtras.call<void>(
+      'bedtime',
+      {'enabled': active, 'hour': h, 'minute': m},
+    );
+    // Editing a goal alone never opts into notifications.
+    if (schedule) {
+      await apply(enabled, hour, minute);
+      _reminderError = null;
+    }
     reminder = enabled;
     bedHour = hour;
     bedMinute = minute;
+    goals = value;
     try {
       await _persist();
     } catch (_) {
       reminder = old.$1;
       bedHour = old.$2;
       bedMinute = old.$3;
-      await NativeExtras.call<void>('bedtime', {
-        'enabled': old.$1,
-        'hour': old.$2,
-        'minute': old.$3,
-      });
+      goals = old.$4;
+      _reminderError = old.$5;
+      if (schedule) {
+        try {
+          await apply(reminder, bedHour, bedMinute);
+        } catch (_) {
+          reminder = false;
+          _reminderError = appStrings.bedtimeVerificationError;
+          _notify();
+        }
+      }
       rethrow;
     }
   }
@@ -430,6 +466,53 @@ class SleepJournal extends ChangeNotifier {
       fallingAsleepMinutes = previous;
       rethrow;
     }
+  }
+
+  List<SleepSession> sessionsFor(List<AlarmEvent> events) =>
+      SleepSession.fromEvents(
+        events,
+        separateOccurrences: {
+          for (final entry in entries)
+            if (entry.separate) entry.occurrenceId,
+        },
+        canJoin: (previous, current) {
+          final earlier = reviewFor(previous);
+          if (earlier == null) return true;
+          final later = reviewFor(current);
+          if (later != null) return later.occurrenceId == earlier.occurrenceId;
+          // A new alarm set after a recorded wake can be a short nap, even
+          // if the replacement normally falls inside the re-arm window.
+          final setup = current.latestSetupAt;
+          return setup == null || setup.isBefore(earlier.wokeAt);
+        },
+      );
+
+  /// A manual review may have been saved before this phone received the
+  /// alarm history. Only suppress a second proposal near that wake time.
+  /// Never relabel a manual sleep or rewrite its timestamps or identifiers.
+  SleepEntry? reviewFor(SleepSession session) {
+    final ids = session.occurrences.toSet();
+    SleepEntry? manual;
+    final at = session.lastEvent.at;
+    final setup = session.latestSetupAt;
+    for (final entry in entries) {
+      if (ids.contains(entry.occurrenceId) ||
+          entry.occurrences.any(ids.contains)) {
+        return entry;
+      }
+      if (!entry.occurrenceId.startsWith('manual:') ||
+          entry.separate ||
+          (setup != null && !setup.isBefore(entry.wokeAt)) ||
+          !at.isAfter(entry.bedAt)) {
+        continue;
+      }
+      final gap = at.difference(entry.wokeAt).abs();
+      if (gap <= const Duration(minutes: 30) &&
+          (manual == null || gap < at.difference(manual.wokeAt).abs())) {
+        manual = entry;
+      }
+    }
+    return manual;
   }
 
   bool reported(String occurrence) =>

@@ -390,6 +390,25 @@ class _SyncScreenState extends State<SyncScreen> {
                 child: Text(context.strings.saveRecoveryKey),
               ),
             ],
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(context.strings.accountId),
+              subtitle: SelectableText(sync.accountId ?? ''),
+              trailing: IconButton(
+                tooltip: context.strings.copy,
+                onPressed: () async {
+                  await Clipboard.setData(
+                    ClipboardData(text: sync.accountId ?? ''),
+                  );
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text(context.strings.accountIdCopied)),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.copy_outlined),
+              ),
+            ),
             SwitchListTile.adaptive(
               contentPadding: EdgeInsets.zero,
               title: Text(context.strings.historyAndSleepRatings),
@@ -492,30 +511,6 @@ class _SyncScreenState extends State<SyncScreen> {
                               ),
                       ),
               ),
-            ),
-            const SizedBox(height: 16),
-            ExpansionTile(
-              tilePadding: EdgeInsets.zero,
-              title: Text(context.strings.accountId),
-              children: [
-                SelectableText(sync.accountId ?? ''),
-                TextButton.icon(
-                  onPressed: () async {
-                    await Clipboard.setData(
-                      ClipboardData(text: sync.accountId ?? ''),
-                    );
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(context.strings.accountIdCopied),
-                        ),
-                      );
-                    }
-                  },
-                  icon: const Icon(Icons.copy_outlined),
-                  label: Text(context.strings.copy),
-                ),
-              ],
             ),
             const SizedBox(height: 32),
             const Divider(),

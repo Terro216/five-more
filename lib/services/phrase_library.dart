@@ -84,11 +84,10 @@ class PhraseLibrary extends ChangeNotifier {
     for (final source in _selectedSources) {
       final cached = _cache[source];
       final until = cached?.refreshAfter;
-      if (cached == null || until == null || !until.isAfter(now)) continue;
-      waiting[source] = (
-        remaining: until.difference(now),
-        throttled: cached.throttled,
-      );
+      if (cached?.throttled != true || until == null || !until.isAfter(now)) {
+        continue;
+      }
+      waiting[source] = (remaining: until.difference(now), throttled: true);
     }
     return waiting;
   }
@@ -275,13 +274,8 @@ class PhraseLibrary extends ChangeNotifier {
             () => quote,
           );
         }
-        // A manual batch of four random quotes can be repeated immediately.
-        // Keep the pause for large pages and honor provider limits in all modes.
-        final delay =
-            batch.retryAfter ??
-            (batch.incomplete || source == QuoteSource.banter
-                ? null
-                : const Duration(minutes: 1));
+        // Only a provider limit should block another manual request.
+        final delay = batch.retryAfter;
         next[source] = (
           quotes: quotes.values.toList(),
           page: (_cache[source]?.page ?? 0) + (batch.quotes.isEmpty ? 0 : 1),
@@ -388,7 +382,7 @@ class PhraseLibrary extends ChangeNotifier {
     _seen.add(key);
     if (_seen.length > 500) _seen.remove(_seen.first);
     unawaited(_saveSeen());
-    return pool[key]!;
+    return pool[key]!.forDifficulty(difficulty);
   }
 
   Future<void> _saveSeen() async {
@@ -416,8 +410,9 @@ const _offlineBanter = [
     'Если дал слово встать пораньше, подушка поймёт',
   ],
   [
-    'Волк обещал стае встретить рассвет и теперь тихо ищет второй носок',
-    'Брат, настоящий хозяин своего утра сам решает, кому сегодня ставить чайник',
-    'Слово крепче будильника, особенно когда вся стая уже ждёт тебя у подъезда',
+    'Пока волк выбирал, с какой лапы встать, вся стая уже успела позавтракать.',
+    'Волк обещал стае встретить рассвет и теперь тихо ищет второй носок.',
+    'Брат, настоящий хозяин своего утра сам решает, кому сегодня ставить чайник.',
+    'Слово крепче будильника, особенно когда вся стая уже ждёт тебя у подъезда.',
   ],
 ];

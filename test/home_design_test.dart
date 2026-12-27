@@ -232,7 +232,127 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets(
+    'keyboard Done cannot validate the first digit of invalid minutes',
+    (tester) async {
+      final gateway = FakeAlarmGateway();
+      final controller = await showHome(tester, gateway: gateway);
+      final time = find.byKey(const ValueKey('alarm-time-morning'));
+      await tester.ensureVisible(time);
+      await tester.pumpAndSettle();
+      await tester.tap(time);
+      await tester.pumpAndSettle();
+      final minutes = find.byKey(const ValueKey('time-minute-input'));
+      await tester.enterText(minutes, '');
+      await tester.pump();
+      tester.testTextInput.enterText('9');
+      tester.testTextInput.enterText('99');
+      await tester.pump();
+      expect(tester.widget<TextField>(minutes).controller!.text, '99');
+      for (final text in ['', '9', '99']) {
+        await tester.enterText(minutes, text);
+        await tester.pump();
+      }
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(minutes).controller!.text, '99');
+      expect(find.text('00–59'), findsOneWidget);
+      expect(
+        tester
+            .widget<FilledButton>(
+              find.widgetWithText(FilledButton, appStrings.done),
+            )
+            .onPressed,
+        isNull,
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('time-hour-input')),
+        '08',
+      );
+      await tester.pump();
+      expect(tester.widget<TextField>(minutes).controller!.text, '99');
+      await tester.tapAt(const Offset(6, 8));
+      await tester.pumpAndSettle();
+      expect(gateway.scheduleCalls, isEmpty);
+      expect(controller.alarms.single.hour, _morning.hour);
+      expect(controller.alarms.single.minute, _morning.minute);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'quick editor cannot arm an alarm disabled while the sheet was open',
+    (tester) async {
+      final gateway = FakeAlarmGateway();
+      final controller = await showHome(tester, gateway: gateway);
+      final time = find.byKey(const ValueKey('alarm-time-morning'));
+      await tester.ensureVisible(time);
+      await tester.pumpAndSettle();
+      await tester.tap(time);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('time-minute-input')),
+        '45',
+      );
+      await tester.pump();
+      gateway.nativeAlarms[_morning.id] = _morning.copyWith(enabled: false);
+      await controller.refreshStatus();
+      await tester.pump();
+      await tester.tap(find.text(appStrings.done));
+      await tester.pumpAndSettle();
+      expect(gateway.scheduleCalls, isEmpty);
+      expect(controller.alarms.single.enabled, isFalse);
+      expect(find.text(appStrings.alarmChangedWhileEditing), findsWidgets);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   for (final enabled in [false, true]) {
+    testWidgets('outside tap saves valid time and preserves enabled=$enabled', (
+      tester,
+    ) async {
+      final gateway = FakeAlarmGateway();
+      final controller = await showHome(
+        tester,
+        gateway: gateway,
+        alarms: [_morning.copyWith(enabled: enabled)],
+      );
+      final time = find.byKey(const ValueKey('alarm-time-morning'));
+      Future<void> edit(String minute, {bool done = false}) async {
+        await tester.ensureVisible(time);
+        await tester.pumpAndSettle();
+        await tester.tap(time);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('time-hour-input')),
+          '08',
+        );
+        await tester.enterText(
+          find.byKey(const ValueKey('time-minute-input')),
+          minute,
+        );
+        await tester.pump();
+        if (done) {
+          await tester.tap(find.text(appStrings.done));
+        } else {
+          await tester.tapAt(const Offset(6, 8));
+        }
+        await tester.pumpAndSettle();
+      }
+
+      await edit('99');
+      expect(gateway.scheduleCalls, isEmpty);
+      expect(controller.alarms.single.hour, 7);
+      await edit('17');
+      final alarm = controller.alarms.single;
+      expect((alarm.hour, alarm.minute, alarm.enabled), (8, 17, enabled));
+      expect(gateway.scheduleCalls.single.enabled, enabled);
+      await edit('19', done: true);
+      expect(controller.alarms.single.enabled, isTrue);
+      expect(controller.alarms.single.minute, 19);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('quick time carries its draft into settings ($enabled)', (
       tester,
     ) async {
